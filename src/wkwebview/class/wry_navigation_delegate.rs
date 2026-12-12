@@ -2,10 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::{
+  cell::RefCell,
+  collections::HashMap,
+  sync::{Arc, Mutex},
+};
 
-use objc2::{define_class, msg_send, rc::Retained, runtime::NSObject, MainThreadOnly};
+use objc2::{
+  define_class, msg_send, rc::Retained, runtime::NSObject, DefinedClass, MainThreadOnly,
+};
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol};
+#[cfg(target_os = "macos")]
+use objc2_foundation::{
+  NSURLAuthenticationChallenge, NSURLCredential, NSURLSessionAuthChallengeDisposition,
+};
 use objc2_web_kit::{
   WKDownload, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
   WKNavigationResponse, WKNavigationResponsePolicy,
@@ -14,9 +24,10 @@ use objc2_web_kit::{
 #[cfg(target_os = "ios")]
 use crate::wkwebview::ios::WKWebView::WKWebView;
 #[cfg(target_os = "macos")]
-use objc2_web_kit::WKWebView;
+use objc2_web_kit::{WKContentWorld, WKWebView};
 
 use crate::{
+  hooks::{AuthenticationHandler, PendingScript},
   url_from_webview,
   wkwebview::{
     download::{navigation_download_action, navigation_download_response},
@@ -31,9 +42,22 @@ use crate::{
 use super::wry_download_delegate::WryDownloadDelegate;
 
 pub struct WryNavigationDelegateIvars {
-  pub pending_scripts: Arc<Mutex<Option<Vec<String>>>>,
+  pub pending_scripts: Arc<Mutex<Option<Vec<PendingScript>>>>,
   pub has_download_handler: bool,
   pub navigation_policy_function: Box<dyn Fn(String) -> bool>,
+  /// Sub-frame filter. Absent means the historical navigation handler stands alone.
+  #[cfg(target_os = "macos")]
+  pub frame_navigation_handler: Option<Box<dyn Fn(String) -> bool>>,
+  /// TLS challenge handler. `None` keeps WebKit's unimplemented-method disposition.
+  #[cfg(target_os = "macos")]
+  pub authentication_challenge_handler: Option<AuthenticationHandler>,
+  /// Temporary keychains created for client identities. Dropped with the delegate.
+  #[cfg(target_os = "macos")]
+  pub imported_identities: RefCell<Vec<super::super::authentication::ImportedIdentity>>,
+  /// Named content worlds kept alive for the webview. `worldWithName:` does not
+  /// retain the world for an in-flight `evaluateJavaScript:inContentWorld:`.
+  #[cfg(target_os = "macos")]
+  pub content_worlds: RefCell<HashMap<String, Retained<WKContentWorld>>>,
   pub download_delegate: Option<Retained<WryDownloadDelegate>>,
   pub on_page_load_handler: Option<Box<dyn Fn(PageLoadEvent)>>,
   pub on_web_content_process_terminate_handler: Option<Box<dyn Fn()>>,
@@ -102,6 +126,24 @@ define_class!(
     fn web_content_process_did_terminate(&self, webview: &WKWebView) {
       web_content_process_did_terminate(self, webview);
     }
+
+    #[cfg(target_os = "macos")]
+    #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+    fn did_receive_authentication_challenge(
+      &self,
+      _webview: &WKWebView,
+      challenge: &NSURLAuthenticationChallenge,
+      completion_handler: &block2::Block<
+        dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
+      >,
+    ) {
+      super::super::authentication::handle(
+        &self.ivars().imported_identities,
+        challenge,
+        completion_handler,
+        self.ivars().authentication_challenge_handler.as_ref(),
+      );
+    }
   }
 );
 
@@ -109,9 +151,11 @@ impl WryNavigationDelegate {
   #[allow(clippy::too_many_arguments)]
   pub fn new(
     webview: Retained<WryWebView>,
-    pending_scripts: Arc<Mutex<Option<Vec<String>>>>,
+    pending_scripts: Arc<Mutex<Option<Vec<PendingScript>>>>,
     has_download_handler: bool,
     navigation_handler: Option<Box<dyn Fn(String) -> bool>>,
+    frame_navigation_handler: Option<Box<dyn Fn(String) -> bool>>,
+    authentication_challenge_handler: Option<AuthenticationHandler>,
     download_delegate: Option<Retained<WryDownloadDelegate>>,
     on_page_load_handler: Option<Box<dyn Fn(PageLoadEvent, String)>>,
     on_web_content_process_terminate_handler: Option<Box<dyn Fn()>>,
@@ -142,12 +186,25 @@ impl WryNavigationDelegate {
         None
       };
 
+    #[cfg(target_os = "ios")]
+    let _frame_navigation_handler = frame_navigation_handler;
+    #[cfg(target_os = "ios")]
+    let _authentication_challenge_handler = authentication_challenge_handler;
+
     let delegate = mtm
       .alloc::<WryNavigationDelegate>()
       .set_ivars(WryNavigationDelegateIvars {
         pending_scripts,
         navigation_policy_function,
         has_download_handler,
+        #[cfg(target_os = "macos")]
+        frame_navigation_handler,
+        #[cfg(target_os = "macos")]
+        authentication_challenge_handler,
+        #[cfg(target_os = "macos")]
+        imported_identities: RefCell::new(Vec::new()),
+        #[cfg(target_os = "macos")]
+        content_worlds: RefCell::new(HashMap::new()),
         download_delegate,
         on_page_load_handler,
         on_web_content_process_terminate_handler,

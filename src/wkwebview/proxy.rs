@@ -17,6 +17,7 @@ pub type nw_proxy_config_t = *mut NSObject;
 #[link(name = "Network", kind = "framework")]
 extern "C" {
   fn nw_endpoint_create_host(host: *const c_char, port: *const c_char) -> nw_endpoint_t;
+  pub fn nw_release(object: *mut NSObject);
   pub fn nw_proxy_config_create_socksv5(proxy_endpoint: nw_endpoint_t) -> nw_proxy_config_t;
   pub fn nw_proxy_config_create_http_connect(
     proxy_endpoint: nw_endpoint_t,
@@ -27,6 +28,7 @@ extern "C" {
 impl TryFrom<ProxyEndpoint> for nw_endpoint_t {
   type Error = Error;
   fn try_from(endpoint: ProxyEndpoint) -> Result<Self, Error> {
+    endpoint.validate()?;
     unsafe {
       let endpoint_host =
         CString::new(endpoint.host).map_err(|_| Error::ProxyEndpointCreationFailed)?;

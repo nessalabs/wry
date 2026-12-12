@@ -49,6 +49,10 @@ pub enum Error {
   JniError(#[from] jni::errors::Error),
   #[error("Failed to create proxy endpoint")]
   ProxyEndpointCreationFailed,
+  #[error("isolated content world name must not be empty")]
+  InvalidContentWorld,
+  #[error("this operation is not supported on the current platform: {0}")]
+  UnsupportedFeature(&'static str),
   #[error(transparent)]
   WindowHandleError(#[from] raw_window_handle::HandleError),
   #[error("the window handle kind is not supported")]

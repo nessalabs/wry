@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
+mod authentication;
 mod drag_drop;
 mod util;
 
@@ -29,9 +30,11 @@ use windows::{
 use self::drag_drop::DragDropController;
 use super::Theme;
 use crate::{
-  custom_protocol_workaround, proxy::ProxyConfig, Error, MemoryUsageLevel, NewWindowFeatures,
-  NewWindowOpener, NewWindowResponse, PageLoadEvent, Rect, RequestAsyncResponder, Result,
-  WebViewAttributes, RGBA,
+  custom_protocol_workaround,
+  hooks::{json_int_field, json_string, json_string_field},
+  proxy::ProxyConfig,
+  Error, MemoryUsageLevel, NewWindowFeatures, NewWindowOpener, NewWindowResponse, PageLoadEvent,
+  Rect, RequestAsyncResponder, Result, WebViewAttributes, RGBA,
 };
 
 type EventRegistrationToken = i64;
@@ -65,11 +68,18 @@ pub(crate) struct InnerWebView {
   // the webview gets dropped, otherwise we'll have a memory leak
   #[allow(dead_code)]
   drag_drop_controller: Option<DragDropController>,
+  /// PKCS#12 certificates imported for a later client-certificate challenge.
+  /// Cleared on drop so the private key does not stay in the user profile.
+  client_imports: std::rc::Rc<authentication::ClientCertificateImports>,
 }
 
 impl Drop for InnerWebView {
   fn drop(&mut self) {
+    // Release WebView2's use of an imported key before deleting it. Deleting
+    // first fails while the control still has the key open, and the record
+    // would already be gone.
     let _ = unsafe { self.controller.Close() };
+    self.client_imports.clear();
     if self.is_child {
       let _ = unsafe { DestroyWindow(self.hwnd) };
     }
@@ -136,7 +146,7 @@ impl InnerWebView {
       Self::create_environment(&attributes, pl_attrs.clone())?
     };
     let controller = Self::create_controller(hwnd, &env, attributes.incognito, background_color)?;
-    let webview = Self::init_webview(
+    let (webview, client_imports) = Self::init_webview(
       parent,
       hwnd,
       id.clone(),
@@ -166,6 +176,7 @@ impl InnerWebView {
       webview,
       env,
       drag_drop_controller,
+      client_imports,
     };
 
     if is_child {
@@ -425,8 +436,12 @@ impl InnerWebView {
     controller: &ICoreWebView2Controller,
     pl_attrs: super::PlatformSpecificWebViewAttributes,
     is_child: bool,
-  ) -> Result<ICoreWebView2> {
+  ) -> Result<(
+    ICoreWebView2,
+    std::rc::Rc<authentication::ClientCertificateImports>,
+  )> {
     let webview = unsafe { controller.CoreWebView2()? };
+    let client_imports = authentication::ClientCertificateImports::new();
 
     // Theme
     if let Some(theme) = pl_attrs.theme {
@@ -463,7 +478,16 @@ impl InnerWebView {
     unsafe { Self::set_webview_settings(&webview, &attributes, &pl_attrs)? };
 
     // Webview handlers
-    unsafe { Self::attach_handlers(hwnd, &webview, &mut attributes, &mut token, env)? };
+    unsafe {
+      Self::attach_handlers(
+        hwnd,
+        &webview,
+        &mut attributes,
+        &mut token,
+        env,
+        &client_imports,
+      )?
+    };
 
     // IPC handler
     unsafe { Self::attach_ipc_handler(&webview, &mut attributes, &mut token)? };
@@ -492,6 +516,9 @@ impl InnerWebView {
     // Initialize main and subframe scripts
     for init_script in attributes.initialization_scripts {
       Self::add_script_to_execute_on_document_created(&webview, init_script.script)?;
+    }
+    for init_script in attributes.isolated_initialization_scripts {
+      Self::add_isolated_initialization_script(&webview, &init_script)?;
     }
 
     // Enable clipboard
@@ -557,7 +584,7 @@ impl InnerWebView {
       }
     }
 
-    Ok(webview)
+    Ok((webview, client_imports))
   }
 
   #[inline]
@@ -611,12 +638,24 @@ impl InnerWebView {
     attributes: &mut WebViewAttributes,
     token: &mut EventRegistrationToken,
     env: &ICoreWebView2Environment,
+    client_imports: &std::rc::Rc<authentication::ClientCertificateImports>,
   ) -> Result<()> {
-    // Close container HWND when `window.close` is called in JS
-    webview.add_WindowCloseRequested(
-      &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| DestroyWindow(hwnd))),
-      token,
-    )?;
+    // Close container HWND when `window.close` is called in JS, unless the host
+    // wants to own that window.
+    if let Some(on_close) = attributes.on_window_close_handler.take() {
+      webview.add_WindowCloseRequested(
+        &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+          on_close();
+          Ok(())
+        })),
+        token,
+      )?;
+    } else {
+      webview.add_WindowCloseRequested(
+        &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| DestroyWindow(hwnd))),
+        token,
+      )?;
+    }
 
     // Document title changed handler
     if let Some(document_title_changed_handler) = attributes.document_title_changed_handler.take() {
@@ -691,6 +730,33 @@ impl InnerWebView {
         })),
         token,
       )?;
+    }
+
+    // Child-frame navigations. This event does not fire for the top-level frame,
+    // so the frame handler is the only decision and the historical top-level
+    // handler is left untouched.
+    if let Some(frame_callback) = attributes.frame_navigation_handler.take() {
+      webview.add_FrameNavigationStarting(
+        &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+          let Some(args) = args else {
+            return Ok(());
+          };
+
+          let uri = {
+            let mut uri = PWSTR::null();
+            args.Uri(&mut uri)?;
+            take_pwstr(uri)
+          };
+
+          args.SetCancel(!frame_callback(uri))?;
+          Ok(())
+        })),
+        token,
+      )?;
+    }
+
+    if let Some(handler) = attributes.authentication_challenge_handler.take() {
+      authentication::attach(webview, handler, token, client_imports)?;
     }
 
     let new_window_req_handler = attributes
@@ -1303,6 +1369,34 @@ impl InnerWebView {
   }
 
   #[inline]
+  fn add_isolated_initialization_script(
+    webview: &ICoreWebView2,
+    script: &crate::hooks::IsolatedWorldScript,
+  ) -> Result<()> {
+    let source = if script.for_main_frame_only {
+      format!("if (window === window.top) {{\n{}\n}}", script.script)
+    } else {
+      script.script.clone()
+    };
+    let params = format!(
+      "{{\"source\":{},\"worldName\":{}}}",
+      json_string(&source),
+      json_string(&script.world)
+    );
+    let method = HSTRING::from("Page.addScriptToEvaluateOnNewDocument");
+    let params = HSTRING::from(params);
+    let webview = webview.clone();
+    CallDevToolsProtocolMethodCompletedHandler::wait_for_async_operation(
+      Box::new(move |handler| unsafe {
+        webview
+          .CallDevToolsProtocolMethod(&method, &params, &handler)
+          .map_err(webview2_com::Error::WindowsError)
+      }),
+      Box::new(|error, _body| error),
+    )
+    .map_err(Into::into)
+  }
+
   fn add_script_to_execute_on_document_created(webview: &ICoreWebView2, js: String) -> Result<()> {
     let webview = webview.clone();
     AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(
@@ -1382,6 +1476,81 @@ impl InnerWebView {
     } else {
       Self::execute_script(&self.webview, js, |_| ())?
     }
+    Ok(())
+  }
+
+  pub fn eval_in_world(
+    &self,
+    world: &str,
+    js: &str,
+    callback: Option<impl FnOnce(String) + Send + 'static>,
+  ) -> Result<()> {
+    let callback =
+      Rc::new(RefCell::new(callback.map(|callback| {
+        Box::new(callback) as Box<dyn FnOnce(String) + Send>
+      })));
+    let world = world.to_string();
+    let js = js.to_string();
+    let webview = self.webview.clone();
+    let webview_for_tree = webview.clone();
+    let callback_for_tree = callback.clone();
+    call_devtools(&webview, "Page.getFrameTree", "{}", move |body| {
+      let Some(frame_id) = body
+        .as_deref()
+        .and_then(|body| json_string_field(body, "id"))
+        .map(str::to_string)
+      else {
+        finish_eval(&callback_for_tree, String::new());
+        return;
+      };
+      // `grantUniveralAccess` is the CDP parameter name, including the missing "s".
+      let params = format!(
+        "{{\"frameId\":{},\"worldName\":{},\"grantUniveralAccess\":true}}",
+        json_string(&frame_id),
+        json_string(&world)
+      );
+      let callback_for_world = callback_for_tree.clone();
+      let webview_for_world = webview_for_tree.clone();
+      if call_devtools(
+        &webview_for_tree,
+        "Page.createIsolatedWorld",
+        &params,
+        move |body| {
+          let Some(context_id) = body
+            .as_deref()
+            .and_then(|body| json_int_field(body, "executionContextId"))
+          else {
+            finish_eval(&callback_for_world, String::new());
+            return;
+          };
+          let params = format!(
+            "{{\"expression\":{},\"contextId\":{context_id},\"returnByValue\":true,\"awaitPromise\":true}}",
+            json_string(&js)
+          );
+          let callback_for_eval = callback_for_world.clone();
+          if call_devtools(
+            &webview_for_world,
+            "Runtime.evaluate",
+            &params,
+            move |body| {
+              let value = body
+                .as_deref()
+                .map(crate::hooks::cdp_runtime_evaluate_value)
+                .unwrap_or_default();
+              finish_eval(&callback_for_eval, value);
+            },
+          )
+          .is_err()
+          {
+            finish_eval(&callback_for_world, String::new());
+          }
+        },
+      )
+      .is_err()
+      {
+        finish_eval(&callback_for_tree, String::new());
+      }
+    })?;
     Ok(())
   }
 
@@ -1772,6 +1941,36 @@ pub enum ScrollBarStyle {
 
   /// Fluent UI style overlay scrollbars.
   FluentOverlay,
+}
+
+fn finish_eval(callback: &Rc<RefCell<Option<Box<dyn FnOnce(String) + Send>>>>, value: String) {
+  if let Some(callback) = callback.borrow_mut().take() {
+    callback(value);
+  }
+}
+
+fn call_devtools(
+  webview: &ICoreWebView2,
+  method: &str,
+  params: &str,
+  callback: impl FnOnce(Option<String>) + 'static,
+) -> windows::core::Result<()> {
+  let method = HSTRING::from(method);
+  let params = HSTRING::from(params);
+  unsafe {
+    webview.CallDevToolsProtocolMethod(
+      &method,
+      &params,
+      &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |error, body| {
+        if error.is_ok() {
+          callback(Some(body));
+        } else {
+          callback(None);
+        }
+        Ok(())
+      })),
+    )
+  }
 }
 
 #[inline]

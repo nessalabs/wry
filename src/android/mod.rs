@@ -366,6 +366,15 @@ impl InnerWebView {
     Ok(())
   }
 
+  pub fn eval_in_world(
+    &self,
+    _world: &str,
+    _js: &str,
+    _callback: Option<impl FnOnce(String) + Send + 'static>,
+  ) -> Result<()> {
+    Err(Error::UnsupportedFeature("isolated content worlds"))
+  }
+
   #[cfg(any(debug_assertions, feature = "devtools"))]
   pub fn open_devtools(&self) {}
 
