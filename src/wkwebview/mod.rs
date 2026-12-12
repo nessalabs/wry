@@ -325,18 +325,25 @@ impl InnerWebView {
       }
       #[cfg(feature = "mac-proxy")]
       if let Some(proxy_config) = attributes.proxy_config {
+        // Invalid endpoints return `ProxyEndpointCreationFailed` instead of panicking.
+        // `nw_proxy_config_create_*` can also return null; that is the same error.
         let proxy_config = match proxy_config {
           ProxyConfig::Http(endpoint) => {
-            let nw_endpoint = nw_endpoint_t::try_from(endpoint).unwrap();
+            let nw_endpoint = nw_endpoint_t::try_from(endpoint)?;
             nw_proxy_config_create_http_connect(nw_endpoint, std::ptr::null_mut())
           }
           ProxyConfig::Socks5(endpoint) => {
-            let nw_endpoint = nw_endpoint_t::try_from(endpoint).unwrap();
+            let nw_endpoint = nw_endpoint_t::try_from(endpoint)?;
             nw_proxy_config_create_socksv5(nw_endpoint)
           }
         };
+        let proxy_config = NonNull::new(proxy_config).ok_or(Error::ProxyEndpointCreationFailed)?;
+        // SAFETY: `NonNull` guarantees the Network.framework object is non-null.
+        // The create functions return a +1 reference that we only borrow long enough
+        // to insert into the data store's proxy configuration array.
+        let proxy_config = proxy_config.as_ref();
 
-        let proxies: Retained<NSArray<NSObject>> = NSArray::arrayWithObject(&*proxy_config);
+        let proxies: Retained<NSArray<NSObject>> = NSArray::arrayWithObject(proxy_config);
         data_store.setValue_forKey(Some(&proxies), ns_string!("proxyConfigurations"));
       }
 

@@ -27,6 +27,7 @@ extern "C" {
 impl TryFrom<ProxyEndpoint> for nw_endpoint_t {
   type Error = Error;
   fn try_from(endpoint: ProxyEndpoint) -> Result<Self, Error> {
+    endpoint.validate()?;
     unsafe {
       let endpoint_host =
         CString::new(endpoint.host).map_err(|_| Error::ProxyEndpointCreationFailed)?;
