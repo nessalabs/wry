@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #[cfg(target_os = "macos")]
-mod authentication;
+pub(crate) mod authentication;
 mod download;
 #[cfg(target_os = "macos")]
 mod drag_drop;
@@ -95,7 +95,7 @@ use std::{
 use crate::{
   proxy::ProxyConfig,
   wkwebview::proxy::{
-    nw_endpoint_t, nw_proxy_config_create_http_connect, nw_proxy_config_create_socksv5,
+    nw_endpoint_t, nw_proxy_config_create_http_connect, nw_proxy_config_create_socksv5, nw_release,
   },
 };
 
@@ -160,6 +160,69 @@ pub(crate) struct InnerWebView {
   #[cfg(target_os = "macos")]
   // We need this to update the traffic light inset
   parent_view: Option<Retained<WryWebViewParent>>,
+}
+
+/// Keep one `WKContentWorld` per name for the life of the webview.
+///
+/// `+[WKContentWorld worldWithName:]` returns an object the caller must retain.
+/// Dropping it before `evaluateJavaScript:inContentWorld:` finishes tears the
+/// world down, so the navigation delegate holds the instance.
+#[cfg(target_os = "macos")]
+pub(super) fn cached_content_world(
+  delegate: &WryNavigationDelegate,
+  name: &str,
+  mtm: MainThreadMarker,
+) -> Retained<WKContentWorld> {
+  if let Some(world) = delegate.ivars().content_worlds.borrow().get(name) {
+    return world.clone();
+  }
+  let world = unsafe { WKContentWorld::worldWithName(&NSString::from_str(name), mtm) };
+  delegate
+    .ivars()
+    .content_worlds
+    .borrow_mut()
+    .insert(name.to_string(), world.clone());
+  world
+}
+
+/// Completion block for `evaluateJavaScript`. The callback runs at most once.
+pub(super) fn javascript_completion_handler(
+  callback: Option<Box<dyn FnOnce(String) + Send>>,
+) -> Option<block2::RcBlock<dyn Fn(*mut AnyObject, *mut NSError)>> {
+  let callback = RefCell::new(callback);
+  #[cfg(feature = "tracing")]
+  let span = Mutex::new(Some(tracing::debug_span!("wry::eval").entered()));
+  let needs_handler = callback.borrow().is_some() || cfg!(feature = "tracing");
+  if !needs_handler {
+    return None;
+  }
+  Some(block2::RcBlock::new(
+    move |val: *mut AnyObject, _err: *mut NSError| {
+      #[cfg(feature = "tracing")]
+      span.lock().unwrap().take();
+
+      let mut result = String::new();
+      if !val.is_null() {
+        let json_ns_data = unsafe {
+          NSJSONSerialization::dataWithJSONObject_options_error(
+            &*val,
+            objc2_foundation::NSJSONWritingOptions::FragmentsAllowed,
+          )
+        }
+        .unwrap();
+        let json_string = NSString::alloc();
+        let json_string = unsafe {
+          NSString::initWithData_encoding(json_string, &json_ns_data, NSUTF8StringEncoding)
+        }
+        .unwrap();
+        result = json_string.to_string();
+      }
+
+      if let Some(callback) = callback.borrow_mut().take() {
+        callback(result);
+      }
+    },
+  ))
 }
 
 impl InnerWebView {
@@ -331,23 +394,26 @@ impl InnerWebView {
       if let Some(proxy_config) = attributes.proxy_config {
         // Invalid endpoints return `ProxyEndpointCreationFailed` instead of panicking.
         // `nw_proxy_config_create_*` can also return null; that is the same error.
-        let proxy_config = match proxy_config {
+        let (proxy_config, endpoint) = match proxy_config {
           ProxyConfig::Http(endpoint) => {
             let nw_endpoint = nw_endpoint_t::try_from(endpoint)?;
-            nw_proxy_config_create_http_connect(nw_endpoint, std::ptr::null_mut())
+            (
+              nw_proxy_config_create_http_connect(nw_endpoint, std::ptr::null_mut()),
+              nw_endpoint,
+            )
           }
           ProxyConfig::Socks5(endpoint) => {
             let nw_endpoint = nw_endpoint_t::try_from(endpoint)?;
-            nw_proxy_config_create_socksv5(nw_endpoint)
+            (nw_proxy_config_create_socksv5(nw_endpoint), nw_endpoint)
           }
         };
+        // The create functions retain the endpoint. Drop our +1 either way.
+        nw_release(endpoint);
         let proxy_config = NonNull::new(proxy_config).ok_or(Error::ProxyEndpointCreationFailed)?;
         // SAFETY: `NonNull` guarantees the Network.framework object is non-null.
-        // The create functions return a +1 reference that we only borrow long enough
-        // to insert into the data store's proxy configuration array.
-        let proxy_config = proxy_config.as_ref();
-
-        let proxies: Retained<NSArray<NSObject>> = NSArray::arrayWithObject(proxy_config);
+        // The array retains the configuration, so the create +1 is released after.
+        let proxies: Retained<NSArray<NSObject>> = NSArray::arrayWithObject(proxy_config.as_ref());
+        nw_release(proxy_config.as_ptr());
         data_store.setValue_forKey(Some(&proxies), ns_string!("proxyConfigurations"));
       }
 
@@ -778,53 +844,18 @@ impl InnerWebView {
       scripts.push(PendingScript {
         source: js.into(),
         world: world.map(str::to_string),
+        callback,
       });
       return Ok(());
     }
 
-    #[cfg(target_os = "ios")]
-    {
-      let _ = world;
-    }
-
     // Safety: objc runtime calls are unsafe
     unsafe {
-      let callback = std::cell::RefCell::new(callback);
-      #[cfg(feature = "tracing")]
-      let span = Mutex::new(Some(tracing::debug_span!("wry::eval").entered()));
-      let needs_handler = callback.borrow().is_some() || cfg!(feature = "tracing");
-      let handler = if needs_handler {
-        Some(block2::RcBlock::new(
-          move |val: *mut AnyObject, _err: *mut NSError| {
-            #[cfg(feature = "tracing")]
-            span.lock().unwrap().take();
-
-            let mut result = String::new();
-            if !val.is_null() {
-              let json_ns_data = NSJSONSerialization::dataWithJSONObject_options_error(
-                &*val,
-                objc2_foundation::NSJSONWritingOptions::FragmentsAllowed,
-              )
-              .unwrap();
-              let json_string = NSString::alloc();
-              let json_string =
-                NSString::initWithData_encoding(json_string, &json_ns_data, NSUTF8StringEncoding)
-                  .unwrap();
-              result = json_string.to_string();
-            }
-
-            if let Some(callback) = callback.borrow_mut().take() {
-              callback(result);
-            }
-          },
-        ))
-      } else {
-        None
-      };
+      let handler = javascript_completion_handler(callback);
 
       #[cfg(target_os = "macos")]
       if let Some(world) = world {
-        let content_world = WKContentWorld::worldWithName(&NSString::from_str(world), self.mtm);
+        let content_world = cached_content_world(&self.navigation_policy_delegate, world, self.mtm);
         self
           .webview
           .evaluateJavaScript_inFrame_inContentWorld_completionHandler(
@@ -835,6 +866,9 @@ impl InnerWebView {
           );
         return Ok(());
       }
+
+      #[cfg(target_os = "ios")]
+      let _ = world;
 
       self
         .webview
@@ -849,6 +883,9 @@ impl InnerWebView {
     unsafe {
       let userscript = WKUserScript::alloc(self.mtm);
       let script = if let Some(world) = world {
+        #[cfg(target_os = "macos")]
+        let content_world = cached_content_world(&self.navigation_policy_delegate, world, self.mtm);
+        #[cfg(target_os = "ios")]
         let content_world = WKContentWorld::worldWithName(&NSString::from_str(world), self.mtm);
         WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
           userscript,

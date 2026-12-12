@@ -19,13 +19,20 @@ use webkit2gtk::{
 use webkit2gtk_sys::webkit_authentication_request_authenticate;
 
 use crate::{
-  hooks::{client_certificate_pem, host_of_url, pem_blocks, AuthenticationHandler},
+  hooks::{client_certificate_pem, host_of_url, hosts_match, pem_blocks, AuthenticationHandler},
   AuthenticationChallenge, AuthenticationChallengeKind, AuthenticationChallengeResponse,
 };
 
+/// Extra CAs saved for the next TLS failure of one specific host.
+#[derive(Clone)]
+struct PendingExtraCa {
+  host: String,
+  pem: String,
+}
+
 pub(super) fn attach(webview: &WebView, handler: AuthenticationHandler) {
   let handler = Rc::new(handler);
-  let pending_extra_ca: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+  let pending_extra_ca: Rc<RefCell<Option<PendingExtraCa>>> = Rc::new(RefCell::new(None));
   let pending_for_tls = pending_extra_ca.clone();
   let handler_for_auth = handler;
 
@@ -34,15 +41,19 @@ pub(super) fn attach(webview: &WebView, handler: AuthenticationHandler) {
   });
 
   webview.connect_load_failed_with_tls_errors(move |webview, failing_uri, certificate, _flags| {
-    let Some(extra_ca_pem) = pending_for_tls.borrow_mut().take() else {
-      return false;
-    };
-    if !trusts_with_extra_anchors(certificate, failing_uri, &extra_ca_pem) {
-      return false;
-    }
     let Some(host) = host_of_url(failing_uri) else {
       return false;
     };
+    // A bundle saved for one challenge must not authorize a different host that
+    // fails TLS first. Leave it in place for the host it belongs to.
+    let pending = pending_for_tls.borrow().clone();
+    let Some(pending) = pending.filter(|pending| hosts_match(&pending.host, host)) else {
+      return false;
+    };
+    pending_for_tls.borrow_mut().take();
+    if !trusts_with_extra_anchors(certificate, failing_uri, &pending.pem) {
+      return false;
+    }
     if let Some(context) = webview.web_context() {
       context.allow_tls_certificate_for_host(certificate, host);
       webview.load_uri(failing_uri);
@@ -56,7 +67,7 @@ pub(super) fn attach(webview: &WebView, handler: AuthenticationHandler) {
 fn handle_authenticate(
   request: &AuthenticationRequest,
   handler: &AuthenticationHandler,
-  pending_extra_ca: &RefCell<Option<String>>,
+  pending_extra_ca: &RefCell<Option<PendingExtraCa>>,
 ) -> bool {
   let scheme = request.scheme();
   let kind = match scheme {
@@ -159,7 +170,7 @@ fn present_client_pin(
 fn resolve_server_trust(
   request: &AuthenticationRequest,
   response: AuthenticationChallengeResponse,
-  pending_extra_ca: &RefCell<Option<String>>,
+  pending_extra_ca: &RefCell<Option<PendingExtraCa>>,
 ) -> bool {
   match response {
     AuthenticationChallengeResponse::PerformDefault => false,
@@ -170,15 +181,19 @@ fn resolve_server_trust(
       true
     }
     AuthenticationChallengeResponse::TrustWithExtraAnchors { extra_ca_pem } => {
+      let host = request
+        .host()
+        .map(|host| host.to_string())
+        .unwrap_or_default();
+      if host.is_empty() {
+        request.cancel();
+        return true;
+      }
       let certificate = request
         .proposed_credential()
         .and_then(|mut credential| credential.certificate());
       if let Some(certificate) = certificate {
-        let host = request
-          .host()
-          .map(|host| host.to_string())
-          .unwrap_or_default();
-        let uri = format!("https://{host}");
+        let uri = https_uri_for_host(&host);
         if trusts_with_extra_anchors(&certificate, &uri, &extra_ca_pem) {
           let credential =
             Credential::for_certificate(Some(&certificate), CredentialPersistence::None);
@@ -186,7 +201,10 @@ fn resolve_server_trust(
           return true;
         }
       }
-      *pending_extra_ca.borrow_mut() = Some(extra_ca_pem);
+      *pending_extra_ca.borrow_mut() = Some(PendingExtraCa {
+        host,
+        pem: extra_ca_pem,
+      });
       false
     }
   }
@@ -203,15 +221,27 @@ fn authenticate(request: &AuthenticationRequest, credential: &Credential) {
   }
 }
 
-/// True when the certificate chains to the system roots or to any CA in `extra_ca_pem`.
-fn trusts_with_extra_anchors(certificate: &TlsCertificate, uri: &str, extra_ca_pem: &str) -> bool {
-  let host = host_of_url(uri).unwrap_or("");
-  let identity = if host.is_empty() {
-    None
+/// `https://host`, with brackets when `host` is an IPv6 literal.
+fn https_uri_for_host(host: &str) -> String {
+  if host.contains(':') {
+    format!("https://[{host}]")
   } else {
-    gio::NetworkAddress::parse(host, 443).ok()
+    format!("https://{host}")
+  }
+}
+
+/// True when the certificate chains to the system roots or to any CA in `extra_ca_pem`.
+///
+/// The host is required. `g_tls_certificate_verify` treats a null identity as
+/// "do not check the name", so a parse failure fails closed instead.
+fn trusts_with_extra_anchors(certificate: &TlsCertificate, uri: &str, extra_ca_pem: &str) -> bool {
+  let Some(host) = host_of_url(uri).filter(|host| !host.is_empty()) else {
+    return false;
   };
-  let system = certificate.verify(identity.as_ref(), None::<&TlsCertificate>);
+  let Some(identity) = gio::NetworkAddress::parse(host, 443).ok() else {
+    return false;
+  };
+  let system = certificate.verify(Some(&identity), None::<&TlsCertificate>);
   if system.is_empty() {
     return true;
   }
@@ -219,7 +249,7 @@ fn trusts_with_extra_anchors(certificate: &TlsCertificate, uri: &str, extra_ca_p
     let Ok(anchor) = TlsCertificate::from_pem(&block) else {
       continue;
     };
-    let flags = certificate.verify(identity.as_ref(), Some(&anchor));
+    let flags = certificate.verify(Some(&identity), Some(&anchor));
     if flags.is_empty() {
       return true;
     }

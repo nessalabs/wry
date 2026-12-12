@@ -6,12 +6,15 @@
 use crate::Error;
 
 /// A script queued until the document is ready to evaluate it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-// Queued by macOS and Linux. Windows evaluates immediately.
+///
+/// The callback is kept so `evaluate_script*_with_callback` still runs when the
+/// call happens before the first document commit. Windows evaluates immediately
+/// and does not queue.
 #[allow(dead_code)]
 pub(crate) struct PendingScript {
   pub source: String,
   pub world: Option<String>,
+  pub callback: Option<Box<dyn FnOnce(String) + Send>>,
 }
 
 /// An initialization script that runs in a named isolated content world.
@@ -27,7 +30,7 @@ pub(crate) struct IsolatedWorldScript {
 /// Supply either a PEM certificate plus private key, or a PKCS#12 (`PFX`) blob.
 /// PKCS#12 is the reliable way to attach a private key on macOS and Windows.
 /// Linux accepts a PEM certificate and PEM private key via `GTlsCertificate`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ClientCertificate {
   /// PEM-encoded X.509 certificate or chain, leaf first.
   pub certificate_pem: String,
@@ -37,6 +40,27 @@ pub struct ClientCertificate {
   pub pkcs12_der: Option<Vec<u8>>,
   /// Password for an encrypted private key or PKCS#12 blob. Empty when unset.
   pub password: Option<String>,
+}
+
+impl std::fmt::Debug for ClientCertificate {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter
+      .debug_struct("ClientCertificate")
+      .field("certificate_pem", &self.certificate_pem)
+      .field(
+        "private_key_pem",
+        &self.private_key_pem.as_ref().map(|_| "<redacted>"),
+      )
+      .field(
+        "pkcs12_der",
+        &self
+          .pkcs12_der
+          .as_ref()
+          .map(|der| format!("<redacted {} bytes>", der.len())),
+      )
+      .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+      .finish()
+  }
 }
 
 /// A client certificate the platform can already present without importing anything.
@@ -107,19 +131,23 @@ pub enum AuthenticationChallengeResponse {
   /// On Windows, `certificate.certificate_pem` is matched against
   /// [`AuthenticationChallengeKind::ClientCertificate::available`]. A `pkcs12_der`
   /// is imported into the current user's personal certificate store so a later
-  /// challenge can select it. WebView2 can only select a certificate that is
-  /// already in that collection for the current event.
+  /// challenge can select it, and that certificate and its key container are
+  /// deleted when the webview is dropped. WebView2 can only select a certificate
+  /// that is already in that collection for the current event.
   UseClientCertificate(ClientCertificate),
   /// Select [`AuthenticationChallengeKind::ClientCertificate::available`] by index.
   SelectAvailableClientCertificate(usize),
   /// Trust the server when it chains to the system roots **or** to a certificate
-  /// in this PEM bundle.
+  /// in this PEM bundle, and the certificate is valid for the challenge host.
   ///
   /// System anchors stay in place:
   /// macOS calls `SecTrustSetAnchorCertificatesOnly(false)`, Windows builds a
   /// chain engine whose exclusive roots are the system root store plus this
-  /// bundle, and Linux verifies with the default `GTlsDatabase` and then with
-  /// each extra CA.
+  /// bundle and then applies the SSL chain policy (hostname included), and Linux
+  /// verifies with the default `GTlsDatabase` and then with each extra CA.
+  /// A missing or unparsable host is not trusted. On Windows this response can
+  /// only override `CERTIFICATE_IS_INVALID`; a name mismatch, expiry, or
+  /// revocation is cancelled.
   TrustWithExtraAnchors { extra_ca_pem: String },
 }
 
@@ -292,6 +320,116 @@ pub(crate) fn json_string_field<'a>(json: &'a str, key: &str) -> Option<&'a str>
   None
 }
 
+/// JSON value of `Runtime.evaluate`, in the same shape `ExecuteScript` returns.
+///
+/// An exception or a missing `result.value` becomes an empty string, matching the
+/// other platforms' callback.
+#[allow(dead_code)]
+pub(crate) fn cdp_runtime_evaluate_value(body: &str) -> String {
+  if json_key_present(body, "exceptionDetails") {
+    return String::new();
+  }
+  json_raw_field(body, "value")
+    .unwrap_or_default()
+    .to_string()
+}
+
+fn json_key_present(json: &str, key: &str) -> bool {
+  let pattern = format!("\"{key}\"");
+  let mut rest = json;
+  while let Some(index) = rest.find(&pattern) {
+    let after = rest[index + pattern.len()..].trim_start();
+    if after.starts_with(':') {
+      return true;
+    }
+    rest = &rest[index + pattern.len()..];
+  }
+  false
+}
+
+/// Raw JSON text of the first value stored under `key`, quotes included for strings.
+fn json_raw_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+  let pattern = format!("\"{key}\"");
+  let mut rest = json;
+  while let Some(index) = rest.find(&pattern) {
+    let after = rest[index + pattern.len()..].trim_start();
+    if let Some(after) = after.strip_prefix(':') {
+      if let Some(value) = json_raw_value(after.trim_start()) {
+        return Some(value);
+      }
+    }
+    rest = &rest[index + pattern.len()..];
+  }
+  None
+}
+
+fn json_raw_value(input: &str) -> Option<&str> {
+  let bytes = input.as_bytes();
+  if bytes.is_empty() {
+    return None;
+  }
+  match bytes[0] {
+    b'"' => {
+      let mut index = 1;
+      while index < bytes.len() {
+        if bytes[index] == b'\\' {
+          index += 2;
+          continue;
+        }
+        if bytes[index] == b'"' {
+          return Some(&input[..=index]);
+        }
+        index += 1;
+      }
+      None
+    }
+    b'{' | b'[' => {
+      let open = bytes[0];
+      let close = if open == b'{' { b'}' } else { b']' };
+      let mut depth = 0i32;
+      let mut in_string = false;
+      let mut escape = false;
+      for (index, byte) in bytes.iter().enumerate() {
+        if in_string {
+          if escape {
+            escape = false;
+          } else if *byte == b'\\' {
+            escape = true;
+          } else if *byte == b'"' {
+            in_string = false;
+          }
+          continue;
+        }
+        match *byte {
+          b'"' => in_string = true,
+          byte if byte == open => depth += 1,
+          byte if byte == close => {
+            depth -= 1;
+            if depth == 0 {
+              return Some(&input[..=index]);
+            }
+          }
+          _ => {}
+        }
+      }
+      None
+    }
+    b't' | b'f' | b'n' => {
+      let end = input
+        .find(|ch: char| !ch.is_ascii_alphabetic())
+        .unwrap_or(input.len());
+      Some(&input[..end])
+    }
+    b'-' | b'0'..=b'9' => {
+      let end = input
+        .find(|ch: char| !(ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.' | 'e' | 'E')))
+        .unwrap_or(input.len());
+      Some(&input[..end])
+    }
+    _ => None,
+  }
+}
+
 /// First JSON integer stored under `key`.
 #[allow(dead_code)]
 pub(crate) fn json_int_field(json: &str, key: &str) -> Option<i64> {
@@ -373,6 +511,22 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     }
   }
   Some(out)
+}
+
+/// `COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID`.
+///
+/// Name mismatch (`1`), expiry (`2`), and revocation (`4`) are not overridable:
+/// a cache-only chain build does not reliably report those, and
+/// `ServerCertificateErrorDetected` already classified them.
+#[allow(dead_code)]
+pub(crate) fn webview2_status_allows_extra_ca(status: i32) -> bool {
+  status == 5
+}
+
+/// ASCII case-insensitive host comparison for a challenge and a later TLS error.
+#[allow(dead_code)]
+pub(crate) fn hosts_match(left: &str, right: &str) -> bool {
+  left.eq_ignore_ascii_case(right)
 }
 
 /// Ignore revocation-status noise that does not mean the certificate is untrusted.
@@ -466,6 +620,32 @@ Yg==
   }
 
   #[test]
+  fn cdp_evaluate_value_matches_execute_script_json() {
+    assert_eq!(
+      cdp_runtime_evaluate_value(r#"{"result":{"type":"string","value":"hi"}}"#),
+      r#""hi""#
+    );
+    assert_eq!(
+      cdp_runtime_evaluate_value(r#"{"result":{"type":"number","value":3}}"#),
+      "3"
+    );
+    assert_eq!(
+      cdp_runtime_evaluate_value(r#"{"result":{"type":"object","value":{"a":1}}}"#),
+      r#"{"a":1}"#
+    );
+    assert_eq!(
+      cdp_runtime_evaluate_value(
+        r#"{"exceptionDetails":{"text":"x"},"result":{"type":"string","value":"hi"}}"#
+      ),
+      ""
+    );
+    assert_eq!(
+      cdp_runtime_evaluate_value(r#"{"result":{"type":"string","value":"exceptionDetails"}}"#),
+      r#""exceptionDetails""#
+    );
+  }
+
+  #[test]
   fn json_helpers_round_trip_plain_cdp_values() {
     assert_eq!(json_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
     let frame = r#"{"frameTree":{"frame":{"id":"ABC123","url":"about:blank"}}}"#;
@@ -481,6 +661,22 @@ Yg==
       require_world_name(""),
       Err(Error::InvalidContentWorld)
     ));
+  }
+
+  #[test]
+  fn webview2_extra_ca_does_not_override_name_expiry_or_revocation() {
+    assert!(webview2_status_allows_extra_ca(5));
+    assert!(!webview2_status_allows_extra_ca(1));
+    assert!(!webview2_status_allows_extra_ca(2));
+    assert!(!webview2_status_allows_extra_ca(4));
+    assert!(!webview2_status_allows_extra_ca(0));
+  }
+
+  #[test]
+  fn host_match_ignores_ascii_case_only() {
+    assert!(hosts_match("Example.COM", "example.com"));
+    assert!(!hosts_match("a.example", "b.example"));
+    assert!(!hosts_match("", "example.com"));
   }
 
   #[test]

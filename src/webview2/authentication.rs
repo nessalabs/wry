@@ -3,7 +3,7 @@
 //! Both events are registered only when the host installed a handler. Without
 //! one, WebView2 keeps its own certificate dialog and error page.
 
-use std::{mem::size_of, rc::Rc};
+use std::{cell::RefCell, ffi::c_void, mem::size_of, rc::Rc};
 
 use webview2_com::{
   take_pwstr, ClientCertificateRequestedEventHandler, Microsoft::Web::WebView2::Win32::*,
@@ -17,25 +17,49 @@ use windows::{
 use crate::{
   hooks::{
     certificate_trust_error_is_fatal, first_pem_der, pem_ders, pem_material_equal,
-    AuthenticationHandler,
+    webview2_status_allows_extra_ca, AuthenticationHandler,
   },
   AuthenticationChallenge, AuthenticationChallengeKind, AuthenticationChallengeResponse,
   AvailableClientCertificate,
 };
 
+/// PKCS#12 material imported for a later client-certificate challenge.
+///
+/// Dropping this removes the certificate from the current user's `MY` store and
+/// deletes the key container. The import has to persist until that later event,
+/// because WebView2 will not select a certificate that is not already in `MY`.
+pub(super) struct ClientCertificateImports {
+  items: RefCell<Vec<ImportedClientMaterial>>,
+}
+
+impl ClientCertificateImports {
+  pub(super) fn new() -> Rc<Self> {
+    Rc::new(Self {
+      items: RefCell::new(Vec::new()),
+    })
+  }
+
+  pub(super) fn clear(&self) {
+    self.items.borrow_mut().clear();
+  }
+}
+
 pub(super) fn attach(
   webview: &ICoreWebView2,
   handler: AuthenticationHandler,
   token: &mut i64,
+  imports: &Rc<ClientCertificateImports>,
 ) -> crate::Result<()> {
   let handler = Rc::new(handler);
+  let imports = imports.clone();
   if let Ok(webview5) = webview.cast::<ICoreWebView2_5>() {
     let handler = handler.clone();
+    let imports = imports.clone();
     unsafe {
       webview5.add_ClientCertificateRequested(
         &ClientCertificateRequestedEventHandler::create(Box::new(move |_, args| {
           if let Some(args) = args {
-            let _ = handle_client_certificate(&args, handler.as_ref());
+            let _ = handle_client_certificate(&args, handler.as_ref(), &imports);
           }
           Ok(())
         })),
@@ -64,6 +88,7 @@ pub(super) fn attach(
 fn handle_client_certificate(
   args: &ICoreWebView2ClientCertificateRequestedEventArgs,
   handler: &AuthenticationHandler,
+  imports: &ClientCertificateImports,
 ) -> windows::core::Result<()> {
   let host = read_pwstr(|ptr| unsafe { args.Host(ptr) })?;
   let mut port = 0i32;
@@ -121,7 +146,9 @@ fn handle_client_certificate(
       // collection. Import PKCS#12 so a later challenge can see it, and cancel
       // this one rather than showing the system picker.
       if let Some(pkcs12) = certificate.pkcs12_der.as_deref() {
-        let _ = import_pkcs12(pkcs12, certificate.password.as_deref());
+        if let Some(material) = import_pkcs12(pkcs12, certificate.password.as_deref()) {
+          imports.items.borrow_mut().push(material);
+        }
       }
       unsafe {
         args.SetCancel(true)?;
@@ -180,13 +207,20 @@ fn handle_server_certificate(
       COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL
     }
     AuthenticationChallengeResponse::TrustWithExtraAnchors { extra_ca_pem } => {
-      let trusted = server_certificate.as_ref().is_some_and(|certificate| {
-        server_certificate_trusted(
-          certificate,
-          server_certificate_pem.as_deref(),
-          &extra_ca_pem,
-        )
-      });
+      // Only an "invalid" status is an untrusted-root failure we may override.
+      // Name mismatch, expiry, and revocation stay cancelled even when a
+      // cache-only chain build does not repeat that error.
+      let host = crate::hooks::host_of_url(&uri).unwrap_or("");
+      let trusted = webview2_status_allows_extra_ca(status.0)
+        && !host.is_empty()
+        && server_certificate.as_ref().is_some_and(|certificate| {
+          server_certificate_trusted(
+            certificate,
+            server_certificate_pem.as_deref(),
+            &extra_ca_pem,
+            host,
+          )
+        });
       if trusted {
         COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW
       } else {
@@ -256,11 +290,12 @@ fn read_pwstr(
 /// Import a PKCS#12 blob into the current user's personal store.
 ///
 /// The private key is stored in the user key container (`CRYPT_USER_KEYSET`) so a
-/// later `ClientCertificateRequested` event can select the certificate. This
-/// event itself cannot present a certificate that was not already enumerated.
-fn import_pkcs12(der: &[u8], password: Option<&str>) -> bool {
+/// later `ClientCertificateRequested` event can select the certificate. The
+/// returned material deletes that certificate and key when the webview drops.
+/// This event itself cannot present a certificate that was not already enumerated.
+fn import_pkcs12(der: &[u8], password: Option<&str>) -> Option<ImportedClientMaterial> {
   if der.is_empty() {
-    return false;
+    return None;
   }
   let blob = CRYPT_INTEGER_BLOB {
     cbData: der.len() as u32,
@@ -273,37 +308,47 @@ fn import_pkcs12(der: &[u8], password: Option<&str>) -> bool {
     .unwrap_or(PCWSTR::null());
   let flags = CRYPT_USER_KEYSET | PKCS12_INCLUDE_EXTENDED_PROPERTIES;
   let Ok(imported) = (unsafe { PFXImportCertStore(&blob, password, flags) }) else {
-    return false;
+    return None;
   };
+  let material = collect_imported_material(imported);
   let Ok(personal) = (unsafe { CertOpenSystemStoreW(None, w!("MY")) }) else {
     unsafe {
       let _ = CertCloseStore(Some(imported), 0);
     }
-    return false;
+    // `material` drops here and deletes the key containers the import created.
+    return None;
   };
   copy_certificates(imported, personal);
   unsafe {
     let _ = CertCloseStore(Some(imported), 0);
     let _ = CertCloseStore(Some(personal), 0);
   }
-  true
+  if material.cert_ders.is_empty() && material.containers.is_empty() {
+    None
+  } else {
+    Some(material)
+  }
 }
 
 fn server_certificate_trusted(
   certificate: &ICoreWebView2Certificate,
   leaf_pem: Option<&str>,
   extra_ca_pem: &str,
+  host: &str,
 ) -> bool {
   let Some(leaf) = leaf_pem.and_then(first_pem_der) else {
     return false;
   };
   let mut intermediates = Vec::new();
+  if host.is_empty() {
+    return false;
+  }
   if let Ok(chain) = unsafe { certificate.PemEncodedIssuerCertificateChain() } {
     for pem in read_string_collection(&chain) {
       intermediates.extend(pem_ders(&pem));
     }
   }
-  certificate_chains_to_system_or_extra(&leaf, &intermediates, extra_ca_pem)
+  certificate_chains_to_system_or_extra(&leaf, &intermediates, extra_ca_pem, host)
 }
 
 /// Build a chain whose only roots are the system ROOT store plus `extra_ca_pem`.
@@ -315,6 +360,7 @@ fn certificate_chains_to_system_or_extra(
   leaf_der: &[u8],
   intermediates: &[Vec<u8>],
   extra_ca_pem: &str,
+  host: &str,
 ) -> bool {
   let encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
   let Ok(system_roots) = (unsafe { CertOpenSystemStoreW(None, w!("ROOT")) }) else {
@@ -343,7 +389,7 @@ fn certificate_chains_to_system_or_extra(
     let _ = add_encoded(additional, encoding, der);
   }
 
-  let trusted = unsafe { chain_is_trusted(encoding, leaf_der, roots, additional) };
+  let trusted = unsafe { chain_is_trusted(encoding, leaf_der, roots, additional, host) };
 
   unsafe {
     let _ = CertCloseStore(Some(system_roots), 0);
@@ -408,6 +454,7 @@ unsafe fn chain_is_trusted(
   leaf_der: &[u8],
   roots: HCERTSTORE,
   additional: HCERTSTORE,
+  host: &str,
 ) -> bool {
   let leaf = CertCreateCertificateContext(encoding, leaf_der);
   if leaf.is_null() {
@@ -448,7 +495,8 @@ unsafe fn chain_is_trusted(
 
   let trusted = built
     && !chain.is_null()
-    && !certificate_trust_error_is_fatal((*chain).TrustStatus.dwErrorStatus);
+    && !certificate_trust_error_is_fatal((*chain).TrustStatus.dwErrorStatus)
+    && ssl_policy_accepts(chain, host);
 
   if !chain.is_null() {
     CertFreeCertificateChain(chain);
@@ -458,4 +506,259 @@ unsafe fn chain_is_trusted(
   }
   let _ = CertFreeCertificateContext(Some(leaf));
   trusted
+}
+
+/// Hostname check. Chain trust status has no name bit, so a public certificate
+/// issued for a different host would otherwise look clean.
+unsafe fn ssl_policy_accepts(chain: *const CERT_CHAIN_CONTEXT, host: &str) -> bool {
+  if host.is_empty() || chain.is_null() {
+    return false;
+  }
+  let mut wide: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+  let mut extra = HTTPSPolicyCallbackData {
+    Anonymous: HTTPSPolicyCallbackData_0 {
+      cbSize: size_of::<HTTPSPolicyCallbackData>() as u32,
+    },
+    dwAuthType: AUTHTYPE_SERVER,
+    fdwChecks: 0,
+    pwszServerName: PWSTR(wide.as_mut_ptr()),
+  };
+  let parameters = CERT_CHAIN_POLICY_PARA {
+    cbSize: size_of::<CERT_CHAIN_POLICY_PARA>() as u32,
+    dwFlags: CERT_CHAIN_POLICY_FLAGS(0),
+    pvExtraPolicyPara: &mut extra as *mut HTTPSPolicyCallbackData as *mut c_void,
+  };
+  let mut status = CERT_CHAIN_POLICY_STATUS {
+    cbSize: size_of::<CERT_CHAIN_POLICY_STATUS>() as u32,
+    ..CERT_CHAIN_POLICY_STATUS::default()
+  };
+  CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &parameters, &mut status).as_bool()
+    && status.dwError == 0
+}
+
+struct KeyContainer {
+  name: Vec<u16>,
+  provider: Vec<u16>,
+  prov_type: u32,
+  flags: u32,
+  key_spec: u32,
+}
+
+struct ImportedClientMaterial {
+  cert_ders: Vec<Vec<u8>>,
+  containers: Vec<KeyContainer>,
+}
+
+impl Drop for ImportedClientMaterial {
+  fn drop(&mut self) {
+    delete_imported_client_material(self);
+  }
+}
+
+fn collect_imported_material(store: HCERTSTORE) -> ImportedClientMaterial {
+  let mut material = ImportedClientMaterial {
+    cert_ders: Vec::new(),
+    containers: Vec::new(),
+  };
+  unsafe {
+    let mut previous: *mut CERT_CONTEXT = std::ptr::null_mut();
+    loop {
+      let current = CertEnumCertificatesInStore(
+        store,
+        if previous.is_null() {
+          None
+        } else {
+          Some(previous)
+        },
+      );
+      if current.is_null() {
+        break;
+      }
+      if let Some(container) = key_container(current) {
+        material.containers.push(container);
+      }
+      let encoded =
+        std::slice::from_raw_parts((*current).pbCertEncoded, (*current).cbCertEncoded as usize);
+      material.cert_ders.push(encoded.to_vec());
+      previous = current;
+    }
+  }
+  material
+}
+
+fn key_container(context: *const CERT_CONTEXT) -> Option<KeyContainer> {
+  unsafe {
+    let mut size = 0u32;
+    if CertGetCertificateContextProperty(context, CERT_KEY_PROV_INFO_PROP_ID, None, &mut size)
+      .is_err()
+      || size == 0
+    {
+      return None;
+    }
+    // The property blob contains pointers. A `Vec<u8>` is only 1-byte aligned,
+    // so copy into `u64` storage before reading `CRYPT_KEY_PROV_INFO`.
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+    if CertGetCertificateContextProperty(
+      context,
+      CERT_KEY_PROV_INFO_PROP_ID,
+      Some(buffer.as_mut_ptr().cast()),
+      &mut size,
+    )
+    .is_err()
+    {
+      return None;
+    }
+    let info = &*(buffer.as_ptr() as *const CRYPT_KEY_PROV_INFO);
+    let name = copy_wide(info.pwszContainerName);
+    if name.len() <= 1 {
+      return None;
+    }
+    Some(KeyContainer {
+      name,
+      provider: copy_wide(info.pwszProvName),
+      prov_type: info.dwProvType,
+      flags: info.dwFlags.0,
+      key_spec: info.dwKeySpec,
+    })
+  }
+}
+
+fn copy_wide(value: PWSTR) -> Vec<u16> {
+  if value.is_null() {
+    return vec![0];
+  }
+  unsafe {
+    let mut len = 0usize;
+    while *value.0.add(len) != 0 {
+      len += 1;
+      if len > 4096 {
+        break;
+      }
+    }
+    let mut out = Vec::with_capacity(len + 1);
+    out.extend_from_slice(std::slice::from_raw_parts(value.0, len));
+    out.push(0);
+    out
+  }
+}
+
+fn delete_imported_client_material(material: &ImportedClientMaterial) {
+  let encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+  if let Ok(personal) = unsafe { CertOpenSystemStoreW(None, w!("MY")) } {
+    for der in &material.cert_ders {
+      unsafe {
+        delete_imported_certificate(personal, encoding, der, &material.containers);
+      }
+    }
+    unsafe {
+      let _ = CertCloseStore(Some(personal), 0);
+    }
+  }
+  for container in &material.containers {
+    delete_key_container(container);
+  }
+}
+
+/// Delete only the `MY` copy whose key container is one this import created.
+///
+/// `CERT_FIND_EXISTING` matches every byte-identical certificate, including one
+/// the user already had for another app.
+unsafe fn delete_imported_certificate(
+  personal: HCERTSTORE,
+  encoding: CERT_QUERY_ENCODING_TYPE,
+  der: &[u8],
+  containers: &[KeyContainer],
+) {
+  let search = CertCreateCertificateContext(encoding, der);
+  if search.is_null() {
+    return;
+  }
+  let mut previous: Option<*const CERT_CONTEXT> = None;
+  loop {
+    let found = CertFindCertificateInStore(
+      personal,
+      encoding,
+      0,
+      CERT_FIND_EXISTING,
+      Some(search.cast()),
+      previous,
+    );
+    if found.is_null() {
+      break;
+    }
+    if certificate_uses_recorded_key(found, containers) {
+      // Frees `found`. The find call already freed `previous`.
+      let _ = CertDeleteCertificateFromStore(found);
+      previous = None;
+    } else {
+      previous = Some(found);
+    }
+  }
+  let _ = CertFreeCertificateContext(Some(search));
+}
+
+unsafe fn certificate_uses_recorded_key(
+  context: *const CERT_CONTEXT,
+  containers: &[KeyContainer],
+) -> bool {
+  let Some(container) = key_container(context) else {
+    return false;
+  };
+  containers
+    .iter()
+    .any(|recorded| recorded.name == container.name && recorded.prov_type == container.prov_type)
+}
+
+fn provider_name(container: &KeyContainer) -> PCWSTR {
+  if container.provider.len() <= 1 {
+    PCWSTR::null()
+  } else {
+    PCWSTR(container.provider.as_ptr())
+  }
+}
+
+fn delete_key_container(container: &KeyContainer) {
+  let machine = container.flags & CRYPT_MACHINE_KEYSET.0 != 0;
+  unsafe {
+    if container.prov_type == 0 {
+      let mut provider = NCRYPT_PROV_HANDLE::default();
+      if NCryptOpenStorageProvider(&mut provider, provider_name(container), 0).is_err() {
+        return;
+      }
+      let mut key = NCRYPT_KEY_HANDLE::default();
+      let flags = if machine {
+        NCRYPT_MACHINE_KEY_FLAG
+      } else {
+        NCRYPT_FLAGS(0)
+      };
+      if NCryptOpenKey(
+        provider,
+        &mut key,
+        PCWSTR(container.name.as_ptr()),
+        CERT_KEY_SPEC(container.key_spec),
+        flags,
+      )
+      .is_ok()
+        && NCryptDeleteKey(key, 0).is_err()
+      {
+        let _ = NCryptFreeObject(NCRYPT_HANDLE(key.0));
+      }
+      let _ = NCryptFreeObject(NCRYPT_HANDLE(provider.0));
+    } else {
+      // `CRYPT_KEY_PROV_INFO.dwFlags` includes `CRYPT_USER_KEYSET`, which
+      // `CryptAcquireContextW` rejects. Keep only the machine-keyset bit.
+      let mut flags = CRYPT_DELETEKEYSET;
+      if machine {
+        flags |= CRYPT_MACHINE_KEYSET.0;
+      }
+      let mut provider = 0usize;
+      let _ = CryptAcquireContextW(
+        &mut provider,
+        PCWSTR(container.name.as_ptr()),
+        provider_name(container),
+        container.prov_type,
+        flags,
+      );
+    }
+  }
 }

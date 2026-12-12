@@ -11,7 +11,9 @@
 use std::{
   cell::RefCell,
   ffi::{c_void, CString},
+  path::PathBuf,
   ptr::{self, NonNull},
+  sync::Mutex,
 };
 
 use block2::Block;
@@ -34,11 +36,13 @@ use crate::{
 
 /// An identity whose private key lives in a temporary keychain.
 ///
-/// `SecKeychainDelete` releases the keychain object. The identity is released
-/// first so its key reference does not outlive the keychain.
-pub(super) struct ImportedIdentity {
+/// The identity is released first so its key reference does not outlive the
+/// keychain. `SecKeychainDelete` removes the file and does **not** release the
+/// `SecKeychainRef`, so the reference is `CFRelease`d on every path.
+pub(crate) struct ImportedIdentity {
   identity: *mut c_void,
   keychain: *mut c_void,
+  path: PathBuf,
 }
 
 impl Drop for ImportedIdentity {
@@ -50,10 +54,11 @@ impl Drop for ImportedIdentity {
       }
       if !self.keychain.is_null() {
         let status = SecKeychainDelete(self.keychain);
-        if status != 0 {
-          CFRelease(self.keychain);
-        }
+        CFRelease(self.keychain);
         self.keychain = ptr::null_mut();
+        if status != 0 {
+          let _ = std::fs::remove_file(&self.path);
+        }
       }
     }
   }
@@ -246,7 +251,7 @@ fn create_certificate(der: &[u8]) -> Option<*mut c_void> {
 
 fn import_identity(certificate: &ClientCertificate) -> Option<ImportedIdentity> {
   let _interaction = InteractionGuard::disable();
-  let keychain = create_temporary_keychain()?;
+  let (keychain, path) = create_temporary_keychain()?;
   let identity = if let Some(pkcs12) = certificate.pkcs12_der.as_deref() {
     import_pkcs12(pkcs12, certificate.password.as_deref(), keychain)
   } else {
@@ -257,12 +262,18 @@ fn import_identity(certificate: &ClientCertificate) -> Option<ImportedIdentity> 
     )
   };
   match identity {
-    Some(identity) if !identity.is_null() => Some(ImportedIdentity { identity, keychain }),
+    Some(identity) if !identity.is_null() => Some(ImportedIdentity {
+      identity,
+      keychain,
+      path,
+    }),
     _ => {
-      // Import failed. Delete the temporary keychain or its file and object leak.
+      // Import failed. Delete the file and release the keychain reference.
       unsafe {
-        if SecKeychainDelete(keychain) != 0 {
-          CFRelease(keychain);
+        let status = SecKeychainDelete(keychain);
+        CFRelease(keychain);
+        if status != 0 {
+          let _ = std::fs::remove_file(&path);
         }
       }
       None
@@ -284,41 +295,84 @@ fn credential_for_identity(identity: *mut c_void) -> *mut NSURLCredential {
   }
 }
 
-struct InteractionGuard {
+struct InteractionState {
+  depth: u32,
   previous: u8,
+}
+
+fn interaction_state() -> &'static Mutex<InteractionState> {
+  static STATE: Mutex<InteractionState> = Mutex::new(InteractionState {
+    depth: 0,
+    previous: 1,
+  });
+  &STATE
+}
+
+struct InteractionGuard {
+  armed: bool,
 }
 
 impl InteractionGuard {
   fn disable() -> Self {
-    let mut previous = 1u8;
-    unsafe {
-      let _ = SecKeychainGetUserInteractionAllowed(&mut previous);
-      let _ = SecKeychainSetUserInteractionAllowed(0);
+    let mut state = interaction_state()
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.depth == 0 {
+      let mut previous = 1u8;
+      unsafe {
+        let _ = SecKeychainGetUserInteractionAllowed(&mut previous);
+        let _ = SecKeychainSetUserInteractionAllowed(0);
+      }
+      state.previous = previous;
     }
-    Self { previous }
+    state.depth += 1;
+    Self { armed: true }
   }
 }
 
 impl Drop for InteractionGuard {
   fn drop(&mut self) {
-    unsafe {
-      let _ = SecKeychainSetUserInteractionAllowed(self.previous);
+    if !self.armed {
+      return;
+    }
+    let mut state = interaction_state()
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.depth = state.depth.saturating_sub(1);
+    if state.depth == 0 {
+      unsafe {
+        let _ = SecKeychainSetUserInteractionAllowed(state.previous);
+      }
     }
   }
 }
 
-fn create_temporary_keychain() -> Option<*mut c_void> {
+fn random_password() -> Option<CString> {
+  let mut bytes = [0u8; 32];
+  // SAFETY: `NULL` is the default random source. `bytes` is a 32-byte stack buffer.
+  let status = unsafe { SecRandomCopyBytes(ptr::null(), bytes.len(), bytes.as_mut_ptr()) };
+  if status != 0 {
+    return None;
+  }
+  let mut password = String::with_capacity(bytes.len() * 2);
+  for byte in bytes {
+    password.push_str(&format!("{byte:02x}"));
+  }
+  CString::new(password).ok()
+}
+
+fn create_temporary_keychain() -> Option<(*mut c_void, PathBuf)> {
   let path = std::env::temp_dir().join(format!(
     "wry-identity-{}-{}",
     std::process::id(),
     unique_keychain_id()
   ));
-  let path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
-  let password = CString::new(format!("wry-{}", std::process::id())).ok()?;
+  let path_c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+  let password = random_password()?;
   let mut keychain: *mut c_void = ptr::null_mut();
   let status = unsafe {
     SecKeychainCreate(
-      path.as_ptr(),
+      path_c.as_ptr(),
       password.as_bytes().len() as u32,
       password.as_ptr().cast(),
       0,
@@ -327,9 +381,13 @@ fn create_temporary_keychain() -> Option<*mut c_void> {
     )
   };
   if status != 0 || keychain.is_null() {
+    if !keychain.is_null() {
+      unsafe { CFRelease(keychain) };
+    }
+    let _ = std::fs::remove_file(&path);
     None
   } else {
-    Some(keychain)
+    Some((keychain, path))
   }
 }
 
@@ -508,6 +566,7 @@ extern "C" {
   fn SecKeychainDelete(keychain: *mut c_void) -> i32;
   fn SecKeychainGetUserInteractionAllowed(state: *mut u8) -> i32;
   fn SecKeychainSetUserInteractionAllowed(state: u8) -> i32;
+  fn SecRandomCopyBytes(random: *const c_void, count: usize, bytes: *mut u8) -> i32;
   fn SecPKCS12Import(data: *const c_void, options: *const c_void, items: *mut *mut CFArray) -> i32;
   fn SecItemImport(
     data: *const c_void,

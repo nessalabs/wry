@@ -677,8 +677,13 @@ struct WebViewAttributes<'a> {
   pub on_window_close_handler: Option<Box<dyn Fn()>>,
 
   /// TLS client-certificate and server-trust handler.
-  /// See [`WebViewBuilder::with_authentication_challenge_handler`].
-  pub authentication_challenge_handler: Option<crate::hooks::AuthenticationHandler>,
+  ///
+  /// The closure receives an [`AuthenticationChallenge`] and returns an
+  /// [`AuthenticationChallengeResponse`]. It is not installed unless
+  /// [`WebViewBuilder::with_authentication_challenge_handler`] is used, so HTTP
+  /// authentication dialogs and the system trust store stay unchanged.
+  pub authentication_challenge_handler:
+    Option<Box<dyn Fn(AuthenticationChallenge) -> AuthenticationChallengeResponse>>,
 
   /// Initialization scripts that run in a named isolated content world.
   pub isolated_initialization_scripts: Vec<crate::hooks::IsolatedWorldScript>,
@@ -1302,7 +1307,7 @@ impl<'a> WebViewBuilder<'a> {
   /// - **Linux**: WebKitGTK navigation policy decisions whose target frame has a
   ///   non-empty name. Unnamed iframes have a null frame name, the same as the main
   ///   frame, so they are not passed to this handler.
-  /// - **Android / iOS**: The handler is stored and not invoked.
+  /// - **Android / iOS**: Has no effect.
   pub fn with_frame_navigation_handler(
     mut self,
     callback: impl Fn(String) -> bool + 'static,
@@ -1327,7 +1332,7 @@ impl<'a> WebViewBuilder<'a> {
   ///   destroyed automatically once this handler is installed.
   /// - **Linux**: WebKitGTK `close`. The webview is not destroyed automatically
   ///   once this handler is installed.
-  /// - **Android / iOS**: The handler is stored and not invoked.
+  /// - **Android / iOS**: Has no effect.
   pub fn with_on_window_close_handler(mut self, handler: impl Fn() + 'static) -> Self {
     self.attrs.on_window_close_handler = Some(Box::new(handler));
     self
@@ -1352,13 +1357,18 @@ impl<'a> WebViewBuilder<'a> {
   /// - **Windows**: WebView2 `ClientCertificateRequested` and
   ///   `ServerCertificateErrorDetected`. Client certificates are selected from
   ///   `MutuallyTrustedCertificates`. A PKCS#12 blob is imported into the current
-  ///   user's personal store for a later challenge. Server trust is evaluated with
-  ///   a chain engine rooted at the system roots plus the extra CA bundle.
+  ///   user's personal store for a later challenge and removed, along with its key
+  ///   container, when the webview is dropped. `TrustWithExtraAnchors` can only
+  ///   override `CERTIFICATE_IS_INVALID`, and only when the certificate chains to
+  ///   the system roots or the extra CAs and passes the SSL hostname policy.
+  ///   A name mismatch, expiry, or revocation is cancelled.
   /// - **Linux**: WebKitGTK `authenticate` (`GTlsCertificate`) and
   ///   `load-failed-with-tls-errors`. A certificate that verifies against the extra
   ///   CAs is allowed with `webkit_web_context_allow_tls_certificate_for_host`.
-  ///   The WebContext TLS error policy is not changed.
-  /// - **Android / iOS**: The handler is stored and not invoked.
+  ///   The WebContext TLS error policy is not changed. An allow is stored on the
+  ///   `WebContext` for that host and certificate until the context is destroyed,
+  ///   which can outlive this webview.
+  /// - **Android / iOS**: Has no effect.
   pub fn with_authentication_challenge_handler(
     mut self,
     handler: impl Fn(AuthenticationChallenge) -> AuthenticationChallengeResponse + 'static,
@@ -1411,7 +1421,7 @@ impl<'a> WebViewBuilder<'a> {
       return self;
     }
     if let Err(error) = crate::hooks::require_world_name(&world) {
-      self.error = Err(error);
+      self.error = self.error.and(Err(error));
       return self;
     }
     self
@@ -2194,7 +2204,8 @@ impl WebView {
   ///   `webkit_web_view_evaluate_javascript` when the `linux-body` feature enables
   ///   WebKitGTK 2.40).
   /// - **Windows**: CDP `Page.createIsolatedWorld` followed by `Runtime.evaluate`
-  ///   in that execution context. The callback receives the CDP result JSON.
+  ///   in that execution context. The callback receives the JSON value, the same
+  ///   shape as [`evaluate_script_with_callback`](Self::evaluate_script_with_callback).
   /// - **Android / iOS**: [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature).
   pub fn evaluate_script_in_world(&self, world: &str, js: &str) -> Result<()> {
     crate::hooks::require_world_name(world)?;
@@ -2205,8 +2216,9 @@ impl WebView {
 
   /// [`evaluate_script_in_world`](Self::evaluate_script_in_world) with a completion callback.
   ///
-  /// The callback receives the same JSON string as [`evaluate_script_with_callback`](Self::evaluate_script_with_callback)
-  /// on macOS and Linux. On Windows it receives the JSON returned by CDP `Runtime.evaluate`.
+  /// The callback receives the same JSON string as
+  /// [`evaluate_script_with_callback`](Self::evaluate_script_with_callback) on every
+  /// platform. On Windows that string is `Runtime.evaluate`'s `result.value`.
   pub fn evaluate_script_in_world_with_callback(
     &self,
     world: &str,

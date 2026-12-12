@@ -368,10 +368,23 @@ impl InnerWebView {
         if let Some(pending_scripts) = pending_scripts_.take() {
           let cancellable: Option<&Cancellable> = None;
           for script in pending_scripts {
-            if let Some(world) = script.world.as_deref() {
-              run_in_world(&webview, &script.source, world, |_| ());
+            let PendingScript {
+              source,
+              world,
+              callback,
+            } = script;
+            if let Some(world) = world.as_deref() {
+              run_in_world(&webview, &source, world, move |result| {
+                if let Some(callback) = callback {
+                  callback(result);
+                }
+              });
             } else {
-              webview.run_javascript(&script.source, cancellable, |_| ());
+              webview.run_javascript(&source, cancellable, move |result| {
+                if let Some(callback) = callback {
+                  callback(javascript_result_json(result));
+                }
+              });
             }
           }
         }
@@ -758,10 +771,12 @@ impl InnerWebView {
     world: Option<&str>,
     callback: Option<impl FnOnce(String) + Send + 'static>,
   ) -> Result<()> {
+    let callback = callback.map(|callback| Box::new(callback) as Box<dyn FnOnce(String) + Send>);
     if let Some(pending_scripts) = &mut *self.pending_scripts.lock().unwrap() {
       pending_scripts.push(PendingScript {
         source: js.into(),
         world: world.map(str::to_string),
+        callback,
       });
     } else if let Some(world) = world {
       run_in_world(&self.webview, js, world, move |result| {

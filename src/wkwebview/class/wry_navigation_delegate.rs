@@ -4,6 +4,7 @@
 
 use std::{
   cell::RefCell,
+  collections::HashMap,
   sync::{Arc, Mutex},
 };
 
@@ -23,7 +24,7 @@ use objc2_web_kit::{
 #[cfg(target_os = "ios")]
 use crate::wkwebview::ios::WKWebView::WKWebView;
 #[cfg(target_os = "macos")]
-use objc2_web_kit::WKWebView;
+use objc2_web_kit::{WKContentWorld, WKWebView};
 
 use crate::{
   hooks::{AuthenticationHandler, PendingScript},
@@ -53,6 +54,10 @@ pub struct WryNavigationDelegateIvars {
   /// Temporary keychains created for client identities. Dropped with the delegate.
   #[cfg(target_os = "macos")]
   pub imported_identities: RefCell<Vec<super::super::authentication::ImportedIdentity>>,
+  /// Named content worlds kept alive for the webview. `worldWithName:` does not
+  /// retain the world for an in-flight `evaluateJavaScript:inContentWorld:`.
+  #[cfg(target_os = "macos")]
+  pub content_worlds: RefCell<HashMap<String, Retained<WKContentWorld>>>,
   pub download_delegate: Option<Retained<WryDownloadDelegate>>,
   pub on_page_load_handler: Option<Box<dyn Fn(PageLoadEvent)>>,
   pub on_web_content_process_terminate_handler: Option<Box<dyn Fn()>>,
@@ -198,6 +203,8 @@ impl WryNavigationDelegate {
         authentication_challenge_handler,
         #[cfg(target_os = "macos")]
         imported_identities: RefCell::new(Vec::new()),
+        #[cfg(target_os = "macos")]
+        content_worlds: RefCell::new(HashMap::new()),
         download_delegate,
         on_page_load_handler,
         on_web_content_process_terminate_handler,

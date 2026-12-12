@@ -2,8 +2,6 @@ use objc2::DeclaredClass;
 #[cfg(target_os = "macos")]
 use objc2_foundation::MainThreadMarker;
 use objc2_foundation::{NSObjectProtocol, NSString};
-#[cfg(target_os = "macos")]
-use objc2_web_kit::WKContentWorld;
 use objc2_web_kit::{
   WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationResponse,
   WKNavigationResponsePolicy,
@@ -31,29 +29,35 @@ pub(crate) fn did_commit_navigation(
 
     // Inject scripts
     let mut pending_scripts = this.ivars().pending_scripts.lock().unwrap();
-    if let Some(scripts) = &*pending_scripts {
+    if let Some(scripts) = pending_scripts.take() {
       for script in scripts {
-        if let Some(world) = script.world.as_deref() {
+        let crate::hooks::PendingScript {
+          source,
+          world,
+          callback,
+        } = script;
+        let handler = super::javascript_completion_handler(callback);
+        if let Some(world) = world.as_deref() {
           // Only macOS has `evaluateJavaScript:inFrame:inContentWorld:`. On iOS the
           // queued world script is skipped; `eval_in_world` already returns
           // `UnsupportedFeature` before queueing.
           #[cfg(target_os = "macos")]
           if let Some(mtm) = MainThreadMarker::new() {
-            let content_world = WKContentWorld::worldWithName(&NSString::from_str(world), mtm);
+            let content_world = super::cached_content_world(this, world, mtm);
             webview.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
-              &NSString::from_str(&script.source),
+              &NSString::from_str(&source),
               None,
               &content_world,
-              None,
+              handler.as_deref(),
             );
           }
           #[cfg(not(target_os = "macos"))]
-          let _ = world;
+          let _ = (world, handler);
         } else {
-          webview.evaluateJavaScript_completionHandler(&NSString::from_str(&script.source), None);
+          webview
+            .evaluateJavaScript_completionHandler(&NSString::from_str(&source), handler.as_deref());
         }
       }
-      *pending_scripts = None;
     }
   }
 }

@@ -68,11 +68,18 @@ pub(crate) struct InnerWebView {
   // the webview gets dropped, otherwise we'll have a memory leak
   #[allow(dead_code)]
   drag_drop_controller: Option<DragDropController>,
+  /// PKCS#12 certificates imported for a later client-certificate challenge.
+  /// Cleared on drop so the private key does not stay in the user profile.
+  client_imports: std::rc::Rc<authentication::ClientCertificateImports>,
 }
 
 impl Drop for InnerWebView {
   fn drop(&mut self) {
+    // Release WebView2's use of an imported key before deleting it. Deleting
+    // first fails while the control still has the key open, and the record
+    // would already be gone.
     let _ = unsafe { self.controller.Close() };
+    self.client_imports.clear();
     if self.is_child {
       let _ = unsafe { DestroyWindow(self.hwnd) };
     }
@@ -139,7 +146,7 @@ impl InnerWebView {
       Self::create_environment(&attributes, pl_attrs.clone())?
     };
     let controller = Self::create_controller(hwnd, &env, attributes.incognito, background_color)?;
-    let webview = Self::init_webview(
+    let (webview, client_imports) = Self::init_webview(
       parent,
       hwnd,
       id.clone(),
@@ -169,6 +176,7 @@ impl InnerWebView {
       webview,
       env,
       drag_drop_controller,
+      client_imports,
     };
 
     if is_child {
@@ -428,8 +436,12 @@ impl InnerWebView {
     controller: &ICoreWebView2Controller,
     pl_attrs: super::PlatformSpecificWebViewAttributes,
     is_child: bool,
-  ) -> Result<ICoreWebView2> {
+  ) -> Result<(
+    ICoreWebView2,
+    std::rc::Rc<authentication::ClientCertificateImports>,
+  )> {
     let webview = unsafe { controller.CoreWebView2()? };
+    let client_imports = authentication::ClientCertificateImports::new();
 
     // Theme
     if let Some(theme) = pl_attrs.theme {
@@ -466,7 +478,16 @@ impl InnerWebView {
     unsafe { Self::set_webview_settings(&webview, &attributes, &pl_attrs)? };
 
     // Webview handlers
-    unsafe { Self::attach_handlers(hwnd, &webview, &mut attributes, &mut token, env)? };
+    unsafe {
+      Self::attach_handlers(
+        hwnd,
+        &webview,
+        &mut attributes,
+        &mut token,
+        env,
+        &client_imports,
+      )?
+    };
 
     // IPC handler
     unsafe { Self::attach_ipc_handler(&webview, &mut attributes, &mut token)? };
@@ -563,7 +584,7 @@ impl InnerWebView {
       }
     }
 
-    Ok(webview)
+    Ok((webview, client_imports))
   }
 
   #[inline]
@@ -617,6 +638,7 @@ impl InnerWebView {
     attributes: &mut WebViewAttributes,
     token: &mut EventRegistrationToken,
     env: &ICoreWebView2Environment,
+    client_imports: &std::rc::Rc<authentication::ClientCertificateImports>,
   ) -> Result<()> {
     // Close container HWND when `window.close` is called in JS, unless the host
     // wants to own that window.
@@ -734,7 +756,7 @@ impl InnerWebView {
     }
 
     if let Some(handler) = attributes.authentication_challenge_handler.take() {
-      authentication::attach(webview, handler, token)?;
+      authentication::attach(webview, handler, token, client_imports)?;
     }
 
     let new_window_req_handler = attributes
@@ -1511,7 +1533,11 @@ impl InnerWebView {
             "Runtime.evaluate",
             &params,
             move |body| {
-              finish_eval(&callback_for_eval, body.unwrap_or_default());
+              let value = body
+                .as_deref()
+                .map(crate::hooks::cdp_runtime_evaluate_value)
+                .unwrap_or_default();
+              finish_eval(&callback_for_eval, value);
             },
           )
           .is_err()
