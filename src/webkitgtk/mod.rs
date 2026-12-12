@@ -52,14 +52,15 @@ use x11_dl::xlib::*;
 pub use web_context::WebContextImpl;
 
 use crate::{
-  proxy::ProxyConfig, web_context::WebContext, Error, NewWindowFeatures, NewWindowOpener,
-  NewWindowResponse, PageLoadEvent, Rect, Result, WebViewAttributes, RGBA,
+  hooks::PendingScript, proxy::ProxyConfig, web_context::WebContext, Error, NewWindowFeatures,
+  NewWindowOpener, NewWindowResponse, PageLoadEvent, Rect, Result, WebViewAttributes, RGBA,
 };
 
 use self::web_context::WebContextExt;
 
 const WEBVIEW_ID: &str = "webview_id";
 
+mod authentication;
 mod drag_drop;
 mod synthetic_mouse_events;
 mod web_context;
@@ -86,7 +87,7 @@ pub(crate) struct InnerWebView {
   pub webview: WebView,
   #[cfg(any(debug_assertions, feature = "devtools"))]
   is_inspector_open: Arc<AtomicBool>,
-  pending_scripts: Arc<Mutex<Option<Vec<String>>>>,
+  pending_scripts: Arc<Mutex<Option<Vec<PendingScript>>>>,
   is_in_fixed_parent: bool,
 
   #[cfg(feature = "x11")]
@@ -341,11 +342,22 @@ impl InnerWebView {
     };
 
     // Initialize message handler
-    w.init("Object.defineProperty(window, 'ipc', { value: Object.freeze({ postMessage: function(x) { window.webkit.messageHandlers['ipc'].postMessage(x) } }) })", true)?;
+    w.init(
+      "Object.defineProperty(window, 'ipc', { value: Object.freeze({ postMessage: function(x) { window.webkit.messageHandlers['ipc'].postMessage(x) } }) })",
+      true,
+      None,
+    )?;
 
     // Initialize scripts
     for init_script in attributes.initialization_scripts {
-      w.init(&init_script.script, init_script.for_main_frame_only)?;
+      w.init(&init_script.script, init_script.for_main_frame_only, None)?;
+    }
+    for init_script in attributes.isolated_initialization_scripts {
+      w.init(
+        &init_script.script,
+        init_script.for_main_frame_only,
+        Some(&init_script.world),
+      )?;
     }
 
     // Run pending webview.eval() scripts once webview loads.
@@ -356,7 +368,11 @@ impl InnerWebView {
         if let Some(pending_scripts) = pending_scripts_.take() {
           let cancellable: Option<&Cancellable> = None;
           for script in pending_scripts {
-            webview.run_javascript(&script, cancellable, |_| ());
+            if let Some(world) = script.world.as_deref() {
+              run_in_world(&webview, &script.source, world, |_| ());
+            } else {
+              webview.run_javascript(&script.source, cancellable, |_| ());
+            }
           }
         }
       }
@@ -457,7 +473,12 @@ impl InnerWebView {
     attributes: &mut WebViewAttributes,
   ) {
     // window.close()
-    webview.connect_close(move |webview| unsafe { webview.destroy() });
+    // Without a host handler this still destroys the webview, which is the historical behavior.
+    if let Some(on_close) = attributes.on_window_close_handler.take() {
+      webview.connect_close(move |_webview| on_close());
+    } else {
+      webview.connect_close(move |webview| unsafe { webview.destroy() });
+    }
 
     // Synthetic mouse events
     synthetic_mouse_events::setup(webview);
@@ -544,20 +565,44 @@ impl InnerWebView {
       });
     }
 
-    // Navigation handler
-    if let Some(navigation_handler) = attributes.navigation_handler.take() {
+    // Navigation handler.
+    // A frame handler is optional and does not change decisions when it is absent.
+    if attributes.navigation_handler.is_some() || attributes.frame_navigation_handler.is_some() {
+      let navigation_handler = attributes.navigation_handler.take();
+      let frame_navigation_handler = attributes.frame_navigation_handler.take();
       webview.connect_decide_policy(move |_webview, policy_decision, policy_type| {
-        let handler = match policy_type {
-          PolicyDecisionType::NavigationAction => &navigation_handler,
-          _ => return false,
-        };
+        if policy_type != PolicyDecisionType::NavigationAction {
+          return false;
+        }
 
         if let Some(policy) = policy_decision.dynamic_cast_ref::<NavigationPolicyDecision>() {
           if let Some(nav_action) = policy.navigation_action() {
             if let Some(uri_req) = nav_action.request() {
               if let Some(uri) = uri_req.uri() {
-                let allow = handler(uri.to_string());
+                let uri = uri.to_string();
+                let top_level_allow = navigation_handler
+                  .as_ref()
+                  .map(|handler| handler(uri.clone()))
+                  .unwrap_or(true);
+                // `frame_name` has been deprecated since WebKitGTK 2.40 in favor of
+                // `NavigationAction::frame_name`, which is itself only generated for 2.40.
+                // The policy-decision accessor is present on every version wry supports.
+                #[allow(deprecated)]
+                let frame_name = policy.frame_name();
+                let is_subframe = crate::hooks::is_named_subframe(frame_name.as_deref());
+                let frame_allow = if is_subframe {
+                  frame_navigation_handler
+                    .as_ref()
+                    .map(|handler| handler(uri))
+                } else {
+                  None
+                };
+                let allow =
+                  crate::hooks::allow_navigation(!is_subframe, top_level_allow, frame_allow);
                 let pointer = policy_decision.as_ptr();
+                // SAFETY: `pointer` is the policy decision GObject borrowed for this signal
+                // emission. `webkit_policy_decision_use` / `ignore` consume that decision
+                // exactly once, which is required because we return true below.
                 unsafe {
                   if allow {
                     webkit_policy_decision_use(pointer)
@@ -574,6 +619,10 @@ impl InnerWebView {
 
         false
       });
+    }
+
+    if let Some(handler) = attributes.authentication_challenge_handler.take() {
+      authentication::attach(webview, handler);
     }
 
     // Download handler
@@ -691,8 +740,35 @@ impl InnerWebView {
     js: &str,
     callback: Option<impl FnOnce(String) + Send + 'static>,
   ) -> Result<()> {
+    self.eval_in_world_inner(js, None, callback)
+  }
+
+  pub fn eval_in_world(
+    &self,
+    world: &str,
+    js: &str,
+    callback: Option<impl FnOnce(String) + Send + 'static>,
+  ) -> Result<()> {
+    self.eval_in_world_inner(js, Some(world), callback)
+  }
+
+  fn eval_in_world_inner(
+    &self,
+    js: &str,
+    world: Option<&str>,
+    callback: Option<impl FnOnce(String) + Send + 'static>,
+  ) -> Result<()> {
     if let Some(pending_scripts) = &mut *self.pending_scripts.lock().unwrap() {
-      pending_scripts.push(js.into());
+      pending_scripts.push(PendingScript {
+        source: js.into(),
+        world: world.map(str::to_string),
+      });
+    } else if let Some(world) = world {
+      run_in_world(&self.webview, js, world, move |result| {
+        if let Some(callback) = callback {
+          callback(result);
+        }
+      });
     } else {
       let cancellable: Option<&Cancellable> = None;
 
@@ -704,13 +780,7 @@ impl InnerWebView {
         drop(span);
 
         if let Some(callback) = callback {
-          let result = result
-            .map(|r| r.js_value().and_then(|js| js.to_json(0)))
-            .unwrap_or_default()
-            .unwrap_or_default()
-            .to_string();
-
-          callback(result);
+          callback(javascript_result_json(result));
         }
       });
     }
@@ -718,19 +788,18 @@ impl InnerWebView {
     Ok(())
   }
 
-  fn init(&self, js: &str, for_main_only: bool) -> Result<()> {
+  fn init(&self, js: &str, for_main_only: bool, world: Option<&str>) -> Result<()> {
     if let Some(manager) = self.webview.user_content_manager() {
-      let script = UserScript::new(
-        js,
-        if for_main_only {
-          UserContentInjectedFrames::TopFrame
-        } else {
-          UserContentInjectedFrames::AllFrames
-        },
-        UserScriptInjectionTime::Start,
-        &[],
-        &[],
-      );
+      let frames = if for_main_only {
+        UserContentInjectedFrames::TopFrame
+      } else {
+        UserContentInjectedFrames::AllFrames
+      };
+      let script = if let Some(world) = world {
+        UserScript::for_world(js, frames, UserScriptInjectionTime::Start, world, &[], &[])
+      } else {
+        UserScript::new(js, frames, UserScriptInjectionTime::Start, &[], &[])
+      };
       manager.add_script(&script);
     } else {
       return Err(Error::InitScriptError);
@@ -1133,6 +1202,39 @@ impl InnerWebView {
     }
 
     Ok(())
+  }
+}
+
+fn javascript_result_json(
+  result: std::result::Result<webkit2gtk::JavascriptResult, gtk::glib::Error>,
+) -> String {
+  result
+    .map(|value| value.js_value().and_then(|js| js.to_json(0)))
+    .unwrap_or_default()
+    .unwrap_or_default()
+    .to_string()
+}
+
+fn run_in_world(webview: &WebView, js: &str, world: &str, callback: impl FnOnce(String) + 'static) {
+  let cancellable: Option<&Cancellable> = None;
+  #[cfg(feature = "linux-body")]
+  {
+    webview.evaluate_javascript(js, Some(world), None, cancellable, move |result| {
+      let json = result
+        .ok()
+        .and_then(|value| value.to_json(0))
+        .unwrap_or_default()
+        .to_string();
+      callback(json);
+    });
+  }
+  #[cfg(not(feature = "linux-body"))]
+  {
+    // `run_javascript_in_world` is the supported API before WebKitGTK 2.40.
+    #[allow(deprecated)]
+    webview.run_javascript_in_world(js, world, cancellable, move |result| {
+      callback(javascript_result_json(result));
+    });
   }
 }
 

@@ -1,5 +1,9 @@
 use objc2::DeclaredClass;
+#[cfg(target_os = "macos")]
+use objc2_foundation::MainThreadMarker;
 use objc2_foundation::{NSObjectProtocol, NSString};
+#[cfg(target_os = "macos")]
+use objc2_web_kit::WKContentWorld;
 use objc2_web_kit::{
   WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationResponse,
   WKNavigationResponsePolicy,
@@ -10,7 +14,7 @@ use crate::wkwebview::ios::WKWebView::WKWebView;
 #[cfg(target_os = "macos")]
 use objc2_web_kit::WKWebView;
 
-use crate::PageLoadEvent;
+use crate::{hooks::allow_navigation, PageLoadEvent};
 
 use super::class::wry_navigation_delegate::WryNavigationDelegate;
 
@@ -29,7 +33,25 @@ pub(crate) fn did_commit_navigation(
     let mut pending_scripts = this.ivars().pending_scripts.lock().unwrap();
     if let Some(scripts) = &*pending_scripts {
       for script in scripts {
-        webview.evaluateJavaScript_completionHandler(&NSString::from_str(script), None);
+        if let Some(world) = script.world.as_deref() {
+          // Only macOS has `evaluateJavaScript:inFrame:inContentWorld:`. On iOS the
+          // queued world script is skipped; `eval_in_world` already returns
+          // `UnsupportedFeature` before queueing.
+          #[cfg(target_os = "macos")]
+          if let Some(mtm) = MainThreadMarker::new() {
+            let content_world = WKContentWorld::worldWithName(&NSString::from_str(world), mtm);
+            webview.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+              &NSString::from_str(&script.source),
+              None,
+              &content_world,
+              None,
+            );
+          }
+          #[cfg(not(target_os = "macos"))]
+          let _ = world;
+        } else {
+          webview.evaluateJavaScript_completionHandler(&NSString::from_str(&script.source), None);
+        }
       }
       *pending_scripts = None;
     }
@@ -73,11 +95,36 @@ pub(crate) fn navigation_policy(
         (*handler).call((WKNavigationActionPolicy::Cancel,));
       }
     } else {
-      let function = &this.ivars().navigation_policy_function;
-      match function(url.to_string()) {
-        true => (*handler).call((WKNavigationActionPolicy::Allow,)),
-        false => (*handler).call((WKNavigationActionPolicy::Cancel,)),
+      let url = url.to_string();
+      let top_level_allow = (this.ivars().navigation_policy_function)(url.clone());
+      // A missing target frame is treated as the main frame. WebKit uses a nil
+      // target frame for window.open navigations, which are not subframes.
+      #[cfg(target_os = "macos")]
+      let is_main_frame = action
+        .targetFrame()
+        .map(|frame| frame.isMainFrame())
+        .unwrap_or(true);
+      #[cfg(not(target_os = "macos"))]
+      let is_main_frame = true;
+      #[cfg(target_os = "macos")]
+      let frame_allow = if is_main_frame {
+        None
+      } else {
+        this
+          .ivars()
+          .frame_navigation_handler
+          .as_ref()
+          .map(|frame_handler| frame_handler(url))
       };
+      #[cfg(not(target_os = "macos"))]
+      let frame_allow = None;
+      let allow = allow_navigation(is_main_frame, top_level_allow, frame_allow);
+      let policy = if allow {
+        WKNavigationActionPolicy::Allow
+      } else {
+        WKNavigationActionPolicy::Cancel
+      };
+      (*handler).call((policy,));
     }
   }
 }

@@ -90,6 +90,7 @@ features = [
   "Win32_UI_HiDpi",
   "Win32_UI_Input",
   "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Security_Cryptography",
 ]
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -131,9 +132,13 @@ objc2-web-kit = { version = "0.3.0", default-features = false, features = [
   "WKUserScript",
   "WKHTTPCookieStore",
   "WKWindowFeatures",
+  "WKContentWorld",
 ] }
 objc2-core-foundation = { version = "0.3.0", default-features = false, features = [
   "std",
+  "CFArray",
+  "CFBase",
+  "CFDictionary",
   "CFCGTypes",
 ] }
 objc2-foundation = { version = "0.3.0", default-features = false, features = [
@@ -147,6 +152,7 @@ objc2-foundation = { version = "0.3.0", default-features = false, features = [
   "NSDictionary",
   "NSObject",
   "NSData",
+  "NSURLProtectionSpace",
   "NSEnumerator",
   "NSKeyValueObserving",
   "NSThread",

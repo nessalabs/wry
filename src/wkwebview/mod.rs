@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
+#[cfg(target_os = "macos")]
+mod authentication;
 mod download;
 #[cfg(target_os = "macos")]
 mod drag_drop;
@@ -69,8 +71,9 @@ use crate::wkwebview::util::operating_system_version;
 use objc2_web_kit::WKWebView;
 
 use objc2_web_kit::{
-  WKAudiovisualMediaTypes, WKInactiveSchedulingPolicy, WKURLSchemeHandler, WKUserContentController,
-  WKUserScript, WKUserScriptInjectionTime, WKWebViewConfiguration, WKWebsiteDataStore,
+  WKAudiovisualMediaTypes, WKContentWorld, WKInactiveSchedulingPolicy, WKURLSchemeHandler,
+  WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebViewConfiguration,
+  WKWebsiteDataStore,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -97,7 +100,8 @@ use crate::{
 };
 
 use crate::{
-  BackgroundThrottlingPolicy, Error, Rect, RequestAsyncResponder, Result, WebViewAttributes, RGBA,
+  hooks::PendingScript, BackgroundThrottlingPolicy, Error, Rect, RequestAsyncResponder, Result,
+  WebViewAttributes, RGBA,
 };
 
 use http::Request;
@@ -137,7 +141,7 @@ pub(crate) struct InnerWebView {
   ns_view: Retained<NSView>,
   #[allow(dead_code)]
   is_child: bool,
-  pending_scripts: Arc<Mutex<Option<Vec<String>>>>,
+  pending_scripts: Arc<Mutex<Option<Vec<PendingScript>>>>,
   // Note that if following functions signatures are changed in the future,
   // all functions pointer declarations in objc callbacks below all need to get updated.
   ipc_handler_delegate: Option<Retained<WryWebViewDelegate>>,
@@ -594,6 +598,8 @@ impl InnerWebView {
         pending_scripts.clone(),
         has_download_handler,
         attributes.navigation_handler,
+        attributes.frame_navigation_handler,
+        attributes.authentication_challenge_handler,
         download_delegate.clone(),
         attributes.on_page_load_handler,
         pl_attrs.on_web_content_process_terminate_handler,
@@ -603,8 +609,11 @@ impl InnerWebView {
       let proto_navigation_policy_delegate = ProtocolObject::from_ref(&*navigation_policy_delegate);
       webview.setNavigationDelegate(Some(proto_navigation_policy_delegate));
 
-      let ui_delegate: Retained<WryWebViewUIDelegate> =
-        WryWebViewUIDelegate::new(mtm, attributes.new_window_req_handler);
+      let ui_delegate: Retained<WryWebViewUIDelegate> = WryWebViewUIDelegate::new(
+        mtm,
+        attributes.new_window_req_handler,
+        attributes.on_window_close_handler,
+      );
       let proto_ui_delegate = ProtocolObject::from_ref(&*ui_delegate);
       webview.setUIDelegate(Some(proto_ui_delegate));
 
@@ -642,13 +651,21 @@ impl InnerWebView {
 
       // Initialize scripts
       w.init(
-r#"Object.defineProperty(window, 'ipc', {
+        r#"Object.defineProperty(window, 'ipc', {
   value: Object.freeze({postMessage: function(s) {window.webkit.messageHandlers.ipc.postMessage(s);}})
 });"#,
-      true
+        true,
+        None,
       );
       for init_script in attributes.initialization_scripts {
-        w.init(&init_script.script, init_script.for_main_frame_only);
+        w.init(&init_script.script, init_script.for_main_frame_only, None);
+      }
+      for init_script in attributes.isolated_initialization_scripts {
+        w.init(
+          &init_script.script,
+          init_script.for_main_frame_only,
+          Some(&init_script.world),
+        );
       }
 
       // Set user agent
@@ -725,22 +742,64 @@ r#"Object.defineProperty(window, 'ipc', {
   }
 
   pub fn eval(&self, js: &str, callback: Option<impl Fn(String) + Send + 'static>) -> Result<()> {
-    if let Some(scripts) = &mut *self.pending_scripts.lock().unwrap() {
-      scripts.push(js.into());
-    } else {
-      // Safety: objc runtime calls are unsafe
-      unsafe {
-        #[cfg(feature = "tracing")]
-        let span = Mutex::new(Some(tracing::debug_span!("wry::eval").entered()));
+    self.eval_with_world(
+      js,
+      None,
+      callback.map(|callback| Box::new(callback) as Box<dyn FnOnce(String) + Send>),
+    )
+  }
 
-        // we need to check if the callback exists outside the handler otherwise it's a segfault
-        if let Some(callback) = callback {
-          let handler = block2::RcBlock::new(move |val: *mut AnyObject, _err: *mut NSError| {
+  pub fn eval_in_world(
+    &self,
+    world: &str,
+    js: &str,
+    callback: Option<impl FnOnce(String) + Send + 'static>,
+  ) -> Result<()> {
+    #[cfg(target_os = "ios")]
+    {
+      let _ = (world, js, callback);
+      return Err(Error::UnsupportedFeature("isolated content worlds"));
+    }
+    #[cfg(target_os = "macos")]
+    self.eval_with_world(
+      js,
+      Some(world),
+      callback.map(|callback| Box::new(callback) as _),
+    )
+  }
+
+  fn eval_with_world(
+    &self,
+    js: &str,
+    world: Option<&str>,
+    callback: Option<Box<dyn FnOnce(String) + Send>>,
+  ) -> Result<()> {
+    if let Some(scripts) = &mut *self.pending_scripts.lock().unwrap() {
+      scripts.push(PendingScript {
+        source: js.into(),
+        world: world.map(str::to_string),
+      });
+      return Ok(());
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+      let _ = world;
+    }
+
+    // Safety: objc runtime calls are unsafe
+    unsafe {
+      let callback = std::cell::RefCell::new(callback);
+      #[cfg(feature = "tracing")]
+      let span = Mutex::new(Some(tracing::debug_span!("wry::eval").entered()));
+      let needs_handler = callback.borrow().is_some() || cfg!(feature = "tracing");
+      let handler = if needs_handler {
+        Some(block2::RcBlock::new(
+          move |val: *mut AnyObject, _err: *mut NSError| {
             #[cfg(feature = "tracing")]
             span.lock().unwrap().take();
 
             let mut result = String::new();
-
             if !val.is_null() {
               let json_ns_data = NSJSONSerialization::dataWithJSONObject_options_error(
                 &*val,
@@ -751,46 +810,61 @@ r#"Object.defineProperty(window, 'ipc', {
               let json_string =
                 NSString::initWithData_encoding(json_string, &json_ns_data, NSUTF8StringEncoding)
                   .unwrap();
-
               result = json_string.to_string();
             }
 
-            callback(result);
-          });
+            if let Some(callback) = callback.borrow_mut().take() {
+              callback(result);
+            }
+          },
+        ))
+      } else {
+        None
+      };
 
-          self
-            .webview
-            .evaluateJavaScript_completionHandler(&NSString::from_str(js), Some(&handler));
-        } else {
-          #[cfg(feature = "tracing")]
-          let handler = Some(block2::RcBlock::new(
-            move |_val: *mut AnyObject, _err: *mut NSError| {
-              span.lock().unwrap().take();
-            },
-          ));
-          #[cfg(not(feature = "tracing"))]
-          let handler: Option<block2::RcBlock<dyn Fn(*mut AnyObject, *mut NSError)>> = None;
-
-          self
-            .webview
-            .evaluateJavaScript_completionHandler(&NSString::from_str(js), handler.as_deref());
-        }
+      #[cfg(target_os = "macos")]
+      if let Some(world) = world {
+        let content_world = WKContentWorld::worldWithName(&NSString::from_str(world), self.mtm);
+        self
+          .webview
+          .evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &NSString::from_str(js),
+            None,
+            &content_world,
+            handler.as_deref(),
+          );
+        return Ok(());
       }
+
+      self
+        .webview
+        .evaluateJavaScript_completionHandler(&NSString::from_str(js), handler.as_deref());
     }
 
     Ok(())
   }
 
-  fn init(&self, js: &str, for_main_only: bool) {
+  fn init(&self, js: &str, for_main_only: bool, world: Option<&str>) {
     // Safety: objc runtime calls are unsafe
     unsafe {
       let userscript = WKUserScript::alloc(self.mtm);
-      let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-        userscript,
-        &NSString::from_str(js),
-        WKUserScriptInjectionTime::AtDocumentStart,
-        for_main_only,
-      );
+      let script = if let Some(world) = world {
+        let content_world = WKContentWorld::worldWithName(&NSString::from_str(world), self.mtm);
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+          userscript,
+          &NSString::from_str(js),
+          WKUserScriptInjectionTime::AtDocumentStart,
+          for_main_only,
+          &content_world,
+        )
+      } else {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+          userscript,
+          &NSString::from_str(js),
+          WKUserScriptInjectionTime::AtDocumentStart,
+          for_main_only,
+        )
+      };
       self.manager.addUserScript(&script);
     }
   }

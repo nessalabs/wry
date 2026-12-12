@@ -350,6 +350,7 @@
 #[cfg(any(target_os = "windows", target_os = "android"))]
 mod custom_protocol_workaround;
 mod error;
+mod hooks;
 #[cfg(any(target_os = "android", test))]
 mod inject_initialization_scripts;
 mod proxy;
@@ -410,6 +411,10 @@ use http::{Request, Response};
 pub use cookie;
 pub use dpi;
 pub use error::*;
+pub use hooks::{
+  AuthenticationChallenge, AuthenticationChallengeKind, AuthenticationChallengeResponse,
+  AvailableClientCertificate, ClientCertificate,
+};
 pub use http;
 pub use proxy::{ProxyConfig, ProxyEndpoint};
 pub use web_context::WebContext;
@@ -665,6 +670,19 @@ struct WebViewAttributes<'a> {
   /// `true` allows to navigate and `false` does not.
   pub navigation_handler: Option<Box<dyn Fn(String) -> bool>>,
 
+  /// Sub-frame navigation handler. See [`WebViewBuilder::with_frame_navigation_handler`].
+  pub frame_navigation_handler: Option<Box<dyn Fn(String) -> bool>>,
+
+  /// Invoked when the page calls `window.close()`. See [`WebViewBuilder::with_on_window_close_handler`].
+  pub on_window_close_handler: Option<Box<dyn Fn()>>,
+
+  /// TLS client-certificate and server-trust handler.
+  /// See [`WebViewBuilder::with_authentication_challenge_handler`].
+  pub authentication_challenge_handler: Option<crate::hooks::AuthenticationHandler>,
+
+  /// Initialization scripts that run in a named isolated content world.
+  pub isolated_initialization_scripts: Vec<crate::hooks::IsolatedWorldScript>,
+
   /// A download started handler to manage incoming downloads.
   ///
   /// The closure takes two parameters, the first is a `String` representing the url being downloaded from and and the
@@ -827,6 +845,10 @@ impl Default for WebViewAttributes<'_> {
       ipc_handler: None,
       drag_drop_handler: None,
       navigation_handler: None,
+      frame_navigation_handler: None,
+      on_window_close_handler: None,
+      authentication_challenge_handler: None,
+      isolated_initialization_scripts: Vec::new(),
       download_started_handler: Some(Box::new(|_, _| true)),
       download_completed_handler: None,
       new_window_req_handler: None,
@@ -1261,6 +1283,145 @@ impl<'a> WebViewBuilder<'a> {
   /// `true` allows to navigate and `false` does not.
   pub fn with_navigation_handler(mut self, callback: impl Fn(String) -> bool + 'static) -> Self {
     self.attrs.navigation_handler = Some(Box::new(callback));
+    self
+  }
+
+  /// Decide whether a sub-frame navigation is allowed.
+  ///
+  /// Return `true` to allow the navigation and `false` to cancel it.
+  /// The existing [`with_navigation_handler`](Self::with_navigation_handler) is unchanged:
+  /// on macOS and Linux it still sees the navigations it sees today, and a subframe is
+  /// allowed only when that handler also allows it. On Windows the existing handler
+  /// stays limited to top-level `NavigationStarting`, and this method subscribes to
+  /// WebView2 `FrameNavigationStarting`.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **Windows**: WebView2 `FrameNavigationStarting` (child frames only).
+  /// - **macOS**: `WKNavigationAction` whose target frame is not the main frame.
+  /// - **Linux**: WebKitGTK navigation policy decisions whose target frame has a
+  ///   non-empty name. Unnamed iframes have a null frame name, the same as the main
+  ///   frame, so they are not passed to this handler.
+  /// - **Android / iOS**: The handler is stored and not invoked.
+  pub fn with_frame_navigation_handler(
+    mut self,
+    callback: impl Fn(String) -> bool + 'static,
+  ) -> Self {
+    self.attrs.frame_navigation_handler = Some(Box::new(callback));
+    self
+  }
+
+  /// Invoked when the loaded page closes itself with `window.close()`.
+  ///
+  /// This is the signal a child or pop-up webview emits after `window.open`.
+  /// The host should destroy the native window that owns the webview.
+  ///
+  /// When this handler is not installed, behavior is unchanged:
+  /// Windows destroys the webview container HWND, Linux destroys the `WebKitWebView`,
+  /// and macOS does nothing.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **macOS**: `WKUIDelegate` `webViewDidClose:`.
+  /// - **Windows**: WebView2 `WindowCloseRequested`. The container HWND is not
+  ///   destroyed automatically once this handler is installed.
+  /// - **Linux**: WebKitGTK `close`. The webview is not destroyed automatically
+  ///   once this handler is installed.
+  /// - **Android / iOS**: The handler is stored and not invoked.
+  pub fn with_on_window_close_handler(mut self, handler: impl Fn() + 'static) -> Self {
+    self.attrs.on_window_close_handler = Some(Box::new(handler));
+    self
+  }
+
+  /// Handle TLS client-certificate requests and server-trust evaluation.
+  ///
+  /// The handler is not installed unless you call this method. HTTP authentication
+  /// dialogs and the system trust store are otherwise left exactly as they are.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **macOS**: `WKNavigationDelegate` `didReceiveAuthenticationChallenge`.
+  ///   With no handler, and when the handler returns
+  ///   [`AuthenticationChallengeResponse::PerformDefault`], wry calls
+  ///   `NSURLSessionAuthChallengeRejectProtectionSpace`. That is the disposition
+  ///   WebKit uses when this delegate method is not implemented, so existing
+  ///   callers keep today's behavior. Client certificates are imported as a
+  ///   `SecIdentity` and returned as an `NSURLCredential`. Extra CAs are added
+  ///   with `SecTrustSetAnchorCertificates` while
+  ///   `SecTrustSetAnchorCertificatesOnly(false)` keeps the system roots.
+  /// - **Windows**: WebView2 `ClientCertificateRequested` and
+  ///   `ServerCertificateErrorDetected`. Client certificates are selected from
+  ///   `MutuallyTrustedCertificates`. A PKCS#12 blob is imported into the current
+  ///   user's personal store for a later challenge. Server trust is evaluated with
+  ///   a chain engine rooted at the system roots plus the extra CA bundle.
+  /// - **Linux**: WebKitGTK `authenticate` (`GTlsCertificate`) and
+  ///   `load-failed-with-tls-errors`. A certificate that verifies against the extra
+  ///   CAs is allowed with `webkit_web_context_allow_tls_certificate_for_host`.
+  ///   The WebContext TLS error policy is not changed.
+  /// - **Android / iOS**: The handler is stored and not invoked.
+  pub fn with_authentication_challenge_handler(
+    mut self,
+    handler: impl Fn(AuthenticationChallenge) -> AuthenticationChallengeResponse + 'static,
+  ) -> Self {
+    self.attrs.authentication_challenge_handler = Some(Box::new(handler));
+    self
+  }
+
+  /// Inject a script into a named isolated content world before the page's own scripts run.
+  ///
+  /// The world cannot see or overwrite the page's JavaScript globals, and the page
+  /// cannot see globals created here. Equivalent to
+  /// [`with_initialization_script_for_world`](Self::with_initialization_script_for_world)
+  /// with `for_main_frame_only` set to `true`.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **macOS / iOS**: `WKUserScript` created in `WKContentWorld.worldWithName`.
+  /// - **Linux**: `webkit_user_script_new_for_world`.
+  /// - **Windows**: CDP `Page.addScriptToEvaluateOnNewDocument` with `worldName`.
+  ///   WebView2 still injects ordinary initialization scripts into every frame.
+  /// - **Android**: The script is ignored. Evaluating in a world returns
+  ///   [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature).
+  pub fn with_initialization_script_in_world<S, W>(self, js: S, world: W) -> Self
+  where
+    S: Into<String>,
+    W: Into<String>,
+  {
+    self.with_initialization_script_for_world(js, true, world)
+  }
+
+  /// Same as [`with_initialization_script_in_world`](Self::with_initialization_script_in_world)
+  /// but with control over main-frame-only injection.
+  ///
+  /// An empty `world` records [`Error::InvalidContentWorld`](crate::Error::InvalidContentWorld)
+  /// and [`build`](Self::build) returns that error.
+  pub fn with_initialization_script_for_world<S, W>(
+    mut self,
+    js: S,
+    for_main_frame_only: bool,
+    world: W,
+  ) -> Self
+  where
+    S: Into<String>,
+    W: Into<String>,
+  {
+    let script = js.into();
+    let world = world.into();
+    if script.is_empty() {
+      return self;
+    }
+    if let Err(error) = crate::hooks::require_world_name(&world) {
+      self.error = Err(error);
+      return self;
+    }
+    self
+      .attrs
+      .isolated_initialization_scripts
+      .push(crate::hooks::IsolatedWorldScript {
+        script,
+        for_main_frame_only,
+        world,
+      });
     self
   }
 
@@ -2020,6 +2181,42 @@ impl WebView {
     self.webview.eval(js, Some(callback))
   }
 
+  /// Evaluate JavaScript in a named isolated content world.
+  ///
+  /// The world is created on demand and reused for the same name. An empty name
+  /// returns [`Error::InvalidContentWorld`](crate::Error::InvalidContentWorld).
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **macOS**: `WKContentWorld.worldWithName` and
+  ///   `evaluateJavaScript:inFrame:inContentWorld:completionHandler:`.
+  /// - **Linux**: `webkit_web_view_run_javascript_in_world` (or
+  ///   `webkit_web_view_evaluate_javascript` when the `linux-body` feature enables
+  ///   WebKitGTK 2.40).
+  /// - **Windows**: CDP `Page.createIsolatedWorld` followed by `Runtime.evaluate`
+  ///   in that execution context. The callback receives the CDP result JSON.
+  /// - **Android / iOS**: [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature).
+  pub fn evaluate_script_in_world(&self, world: &str, js: &str) -> Result<()> {
+    crate::hooks::require_world_name(world)?;
+    self
+      .webview
+      .eval_in_world(world, js, None::<Box<dyn FnOnce(String) + Send + 'static>>)
+  }
+
+  /// [`evaluate_script_in_world`](Self::evaluate_script_in_world) with a completion callback.
+  ///
+  /// The callback receives the same JSON string as [`evaluate_script_with_callback`](Self::evaluate_script_with_callback)
+  /// on macOS and Linux. On Windows it receives the JSON returned by CDP `Runtime.evaluate`.
+  pub fn evaluate_script_in_world_with_callback(
+    &self,
+    world: &str,
+    js: &str,
+    callback: impl FnOnce(String) + Send + 'static,
+  ) -> Result<()> {
+    crate::hooks::require_world_name(world)?;
+    self.webview.eval_in_world(world, js, Some(callback))
+  }
+
   /// Launch print modal for the webview content.
   pub fn print(&self) -> Result<()> {
     self.webview.print()
@@ -2510,5 +2707,33 @@ mod tests {
     if let Err(error) = webview_version() {
       panic!("{}", error);
     }
+  }
+
+  #[test]
+  fn builder_native_hooks_are_callable_without_a_window() {
+    let builder = WebViewBuilder::new()
+      .with_on_window_close_handler(|| {})
+      .with_frame_navigation_handler(|url| url.starts_with("https://"))
+      .with_authentication_challenge_handler(|challenge| match challenge.kind {
+        AuthenticationChallengeKind::ClientCertificate { .. } => {
+          AuthenticationChallengeResponse::UseClientCertificate(ClientCertificate::default())
+        }
+        AuthenticationChallengeKind::ServerTrust { .. } => {
+          AuthenticationChallengeResponse::TrustWithExtraAnchors {
+            extra_ca_pem: String::new(),
+          }
+        }
+      })
+      .with_initialization_script_in_world("globalThis.__agent = 1", "nessa-agent");
+
+    assert!(builder.error.is_ok());
+    assert!(builder.attrs.on_window_close_handler.is_some());
+    assert!(builder.attrs.frame_navigation_handler.is_some());
+    assert!(builder.attrs.authentication_challenge_handler.is_some());
+    assert_eq!(builder.attrs.isolated_initialization_scripts.len(), 1);
+    assert!(builder.attrs.navigation_handler.is_none());
+
+    let rejected = WebViewBuilder::new().with_initialization_script_in_world("1", "");
+    assert!(matches!(rejected.error, Err(Error::InvalidContentWorld)));
   }
 }
