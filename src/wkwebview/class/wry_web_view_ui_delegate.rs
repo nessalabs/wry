@@ -85,6 +85,9 @@ pub struct WryWebViewUIDelegateIvars {
   #[cfg(target_os = "macos")]
   new_windows: Rc<RefCell<Vec<NewWindow>>>,
   permission_handler: Option<Box<dyn Fn(PermissionKind) -> PermissionResponse + Send + Sync>>,
+  /// Host callback for `window.close()`. Not retained with the webview.
+  #[cfg(target_os = "macos")]
+  on_window_close_handler: Option<Box<dyn Fn()>>,
 }
 
 define_class!(
@@ -129,6 +132,17 @@ define_class!(
             (*handler).call((null_mut(),));
           }
         }
+      }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[unsafe(method(webViewDidClose:))]
+    fn web_view_did_close(&self, _webview: &WryWebView) {
+      // WebKit retains this delegate for the duration of the call, so the host
+      // may drop the owning webview inside the handler. The handler itself must
+      // not have captured the webview, or that drop would deadlock on the cycle.
+      if let Some(on_close) = &self.ivars().on_window_close_handler {
+        on_close();
       }
     }
 
@@ -307,9 +321,12 @@ impl WryWebViewUIDelegate {
     mtm: MainThreadMarker,
     new_window_req_handler: Option<Box<dyn Fn(String, NewWindowFeatures) -> NewWindowResponse>>,
     permission_handler: Option<Box<dyn Fn(PermissionKind) -> PermissionResponse + Send + Sync>>,
+    on_window_close_handler: Option<Box<dyn Fn()>>,
   ) -> Retained<Self> {
     #[cfg(target_os = "ios")]
     let _new_window_req_handler = new_window_req_handler;
+    #[cfg(target_os = "ios")]
+    let _on_window_close_handler = on_window_close_handler;
 
     let delegate = mtm
       .alloc::<WryWebViewUIDelegate>()
@@ -319,6 +336,8 @@ impl WryWebViewUIDelegate {
         #[cfg(target_os = "macos")]
         new_windows: Rc::new(RefCell::new(vec![])),
         permission_handler,
+        #[cfg(target_os = "macos")]
+        on_window_close_handler,
       });
     unsafe { msg_send![super(delegate), init] }
   }
