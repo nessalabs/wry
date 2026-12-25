@@ -679,6 +679,7 @@ impl InnerWebView {
         mtm,
         attributes.new_window_req_handler,
         attributes.on_window_close_handler,
+        attributes.media_capture_handler,
       );
       let proto_ui_delegate = ProtocolObject::from_ref(&*ui_delegate);
       webview.setUIDelegate(Some(proto_ui_delegate));

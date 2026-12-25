@@ -25,6 +25,52 @@ pub(crate) struct IsolatedWorldScript {
   pub world: String,
 }
 
+/// Which capture devices a page asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCaptureKind {
+  /// The microphone.
+  Microphone,
+  /// The camera.
+  Camera,
+  /// The camera and the microphone, in one request.
+  CameraAndMicrophone,
+}
+
+/// A page's request to record with the camera or the microphone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaCaptureRequest {
+  /// Serialized origin of the frame that asked, such as `https://example.com` or
+  /// `http://localhost:3000`. A port that is the default for the scheme is left out.
+  /// `null` when the frame has no origin of its own.
+  ///
+  /// This is the asking frame's origin and not that of the page that embeds it.
+  pub origin: String,
+  /// Whether the main frame asked.
+  pub is_main_frame: bool,
+  /// What the frame asked to record with.
+  pub kind: MediaCaptureKind,
+}
+
+/// Serialize the parts WebKit reports for a `WKSecurityOrigin`.
+///
+/// WebKit reports port `0` for the default port and an empty host for an opaque origin.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+pub(crate) fn serialize_origin(protocol: &str, host: &str, port: isize) -> String {
+  if protocol.is_empty() || host.is_empty() {
+    return "null".to_string();
+  }
+  let host = if host.contains(':') && !host.starts_with('[') {
+    format!("[{host}]")
+  } else {
+    host.to_string()
+  };
+  if port == 0 {
+    format!("{protocol}://{host}")
+  } else {
+    format!("{protocol}://{host}:{port}")
+  }
+}
+
 /// A client certificate the host wants the webview to present.
 ///
 /// Supply either a PEM certificate plus private key, or a PKCS#12 (`PFX`) blob.
@@ -544,6 +590,22 @@ pub(crate) fn certificate_trust_error_is_fatal(error_status: u32) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn an_origin_leaves_out_a_default_port_and_names_an_opaque_one() {
+    assert_eq!(
+      serialize_origin("https", "example.com", 0),
+      "https://example.com"
+    );
+    assert_eq!(
+      serialize_origin("http", "localhost", 3000),
+      "http://localhost:3000"
+    );
+    assert_eq!(serialize_origin("http", "::1", 8080), "http://[::1]:8080");
+    assert_eq!(serialize_origin("http", "[::1]", 0), "http://[::1]");
+    assert_eq!(serialize_origin("", "", 0), "null");
+    assert_eq!(serialize_origin("https", "", 0), "null");
+  }
 
   #[test]
   fn navigation_decision_preserves_callers_without_a_frame_handler() {
