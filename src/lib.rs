@@ -413,7 +413,7 @@ pub use dpi;
 pub use error::*;
 pub use hooks::{
   AuthenticationChallenge, AuthenticationChallengeKind, AuthenticationChallengeResponse,
-  AvailableClientCertificate, ClientCertificate,
+  AvailableClientCertificate, ClientCertificate, MediaCaptureKind, MediaCaptureRequest,
 };
 pub use http;
 pub use proxy::{ProxyConfig, ProxyEndpoint};
@@ -676,6 +676,9 @@ struct WebViewAttributes<'a> {
   /// Invoked when the page calls `window.close()`. See [`WebViewBuilder::with_on_window_close_handler`].
   pub on_window_close_handler: Option<Box<dyn Fn()>>,
 
+  /// Camera and microphone request handler. See [`WebViewBuilder::with_media_capture_handler`].
+  pub media_capture_handler: Option<Box<dyn Fn(MediaCaptureRequest) -> bool>>,
+
   /// TLS client-certificate and server-trust handler.
   ///
   /// The closure receives an [`AuthenticationChallenge`] and returns an
@@ -852,6 +855,7 @@ impl Default for WebViewAttributes<'_> {
       navigation_handler: None,
       frame_navigation_handler: None,
       on_window_close_handler: None,
+      media_capture_handler: None,
       authentication_challenge_handler: None,
       isolated_initialization_scripts: Vec::new(),
       download_started_handler: Some(Box::new(|_, _| true)),
@@ -1335,6 +1339,29 @@ impl<'a> WebViewBuilder<'a> {
   /// - **Android / iOS**: Has no effect.
   pub fn with_on_window_close_handler(mut self, handler: impl Fn() + 'static) -> Self {
     self.attrs.on_window_close_handler = Some(Box::new(handler));
+    self
+  }
+
+  /// Decide whether a frame may record with the camera or the microphone.
+  ///
+  /// Return `true` to allow the capture and `false` to deny it. The handler is asked
+  /// when WebKit asks its host, whichever script or frame started the request. WebKit
+  /// may not ask again for a frame it has already let record in the same document.
+  ///
+  /// When this handler is not installed, behavior is unchanged: every request is allowed.
+  /// The system's own microphone and camera permission for the app applies either way.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **macOS / iOS**: `WKUIDelegate`
+  ///   `webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:`.
+  ///   Available on macOS 12+ and iOS 15+.
+  /// - **Windows / Linux / Android**: Has no effect.
+  pub fn with_media_capture_handler(
+    mut self,
+    handler: impl Fn(MediaCaptureRequest) -> bool + 'static,
+  ) -> Self {
+    self.attrs.media_capture_handler = Some(Box::new(handler));
     self
   }
 
@@ -2725,6 +2752,7 @@ mod tests {
   fn builder_native_hooks_are_callable_without_a_window() {
     let builder = WebViewBuilder::new()
       .with_on_window_close_handler(|| {})
+      .with_media_capture_handler(|request| request.is_main_frame)
       .with_frame_navigation_handler(|url| url.starts_with("https://"))
       .with_authentication_challenge_handler(|challenge| match challenge.kind {
         AuthenticationChallengeKind::ClientCertificate { .. } => {
@@ -2740,6 +2768,8 @@ mod tests {
 
     assert!(builder.error.is_ok());
     assert!(builder.attrs.on_window_close_handler.is_some());
+    assert!(builder.attrs.media_capture_handler.is_some());
+    assert!(WebViewAttributes::default().media_capture_handler.is_none());
     assert!(builder.attrs.frame_navigation_handler.is_some());
     assert!(builder.attrs.authentication_challenge_handler.is_some());
     assert_eq!(builder.attrs.isolated_initialization_scripts.len(), 1);
