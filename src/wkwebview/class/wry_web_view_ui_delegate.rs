@@ -23,7 +23,10 @@ use objc2_web_kit::{
   WKFrameInfo, WKMediaCaptureType, WKPermissionDecision, WKSecurityOrigin, WKUIDelegate,
 };
 
-use crate::{NewWindowFeatures, NewWindowResponse, PermissionKind, PermissionResponse, WryWebView};
+use crate::{
+  MediaCaptureKind, MediaCaptureRequest, NewWindowFeatures, NewWindowResponse, PermissionKind,
+  PermissionResponse, WryWebView, hooks::serialize_origin,
+};
 
 #[cfg(target_os = "macos")]
 struct NewWindow {
@@ -88,6 +91,8 @@ pub struct WryWebViewUIDelegateIvars {
   /// Host callback for `window.close()`. Not retained with the webview.
   #[cfg(target_os = "macos")]
   on_window_close_handler: Option<Box<dyn Fn()>>,
+  /// Host decision for camera and microphone requests. Not retained with the webview.
+  media_capture_handler: Option<Box<dyn Fn(MediaCaptureRequest) -> bool>>,
 }
 
 define_class!(
@@ -154,12 +159,26 @@ define_class!(
       &self,
       _webview: &WryWebView,
       _origin: &WKSecurityOrigin,
-      _frame: &WKFrameInfo,
+      frame: &WKFrameInfo,
       capture_type: WKMediaCaptureType,
       decision_handler: &Block<dyn Fn(WKPermissionDecision)>,
     ) {
-      // Call user's permission handler if set
-      let decision = if let Some(handler) = &self.ivars().permission_handler {
+      let decision = if let Some(handler) = &self.ivars().media_capture_handler {
+        let allowed = match capture_kind(capture_type) {
+          // `_origin` is the page's origin. The frame carries its own.
+          Some(kind) => handler(MediaCaptureRequest {
+            origin: frame_origin(frame),
+            is_main_frame: unsafe { frame.isMainFrame() },
+            kind,
+          }),
+          None => false,
+        };
+        if allowed {
+          WKPermissionDecision::Grant
+        } else {
+          WKPermissionDecision::Deny
+        }
+      } else if let Some(handler) = &self.ivars().permission_handler {
         let translate_response = |res: PermissionResponse| match res {
           PermissionResponse::Allow => WKPermissionDecision::Grant,
           PermissionResponse::Deny => WKPermissionDecision::Deny,
@@ -186,7 +205,6 @@ define_class!(
       } else {
         WKPermissionDecision::Grant
       };
-
       (*decision_handler).call((decision,));
     }
 
@@ -316,12 +334,33 @@ define_class!(
   }
 );
 
+fn capture_kind(capture_type: WKMediaCaptureType) -> Option<MediaCaptureKind> {
+  match capture_type {
+    WKMediaCaptureType::Microphone => Some(MediaCaptureKind::Microphone),
+    WKMediaCaptureType::Camera => Some(MediaCaptureKind::Camera),
+    WKMediaCaptureType::CameraAndMicrophone => Some(MediaCaptureKind::CameraAndMicrophone),
+    _ => None,
+  }
+}
+
+fn frame_origin(frame: &WKFrameInfo) -> String {
+  unsafe {
+    let origin = frame.securityOrigin();
+    serialize_origin(
+      &origin.protocol().to_string(),
+      &origin.host().to_string(),
+      origin.port(),
+    )
+  }
+}
+
 impl WryWebViewUIDelegate {
   pub fn new(
     mtm: MainThreadMarker,
     new_window_req_handler: Option<Box<dyn Fn(String, NewWindowFeatures) -> NewWindowResponse>>,
     permission_handler: Option<Box<dyn Fn(PermissionKind) -> PermissionResponse + Send + Sync>>,
     on_window_close_handler: Option<Box<dyn Fn()>>,
+    media_capture_handler: Option<Box<dyn Fn(MediaCaptureRequest) -> bool>>,
   ) -> Retained<Self> {
     #[cfg(target_os = "ios")]
     let _new_window_req_handler = new_window_req_handler;
@@ -338,6 +377,7 @@ impl WryWebViewUIDelegate {
         permission_handler,
         #[cfg(target_os = "macos")]
         on_window_close_handler,
+        media_capture_handler,
       });
     unsafe { msg_send![super(delegate), init] }
   }
