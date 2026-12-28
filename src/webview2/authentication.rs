@@ -456,56 +456,58 @@ unsafe fn chain_is_trusted(
   additional: HCERTSTORE,
   host: &str,
 ) -> bool {
-  let leaf = CertCreateCertificateContext(encoding, leaf_der);
-  if leaf.is_null() {
-    return false;
+  unsafe {
+    let leaf = CertCreateCertificateContext(encoding, leaf_der);
+    if leaf.is_null() {
+      return false;
+    }
+
+    let config = CERT_CHAIN_ENGINE_CONFIG {
+      cbSize: size_of::<CERT_CHAIN_ENGINE_CONFIG>() as u32,
+      hExclusiveRoot: roots,
+      ..CERT_CHAIN_ENGINE_CONFIG::default()
+    };
+    let mut engine = HCERTCHAINENGINE::default();
+    let engine_created = CertCreateCertificateChainEngine(&config, &mut engine).is_ok();
+
+    let parameters = CERT_CHAIN_PARA {
+      cbSize: size_of::<CERT_CHAIN_PARA>() as u32,
+      ..CERT_CHAIN_PARA::default()
+    };
+    let mut chain: *mut CERT_CHAIN_CONTEXT = std::ptr::null_mut();
+    // Cache-only flags keep this off the network. Revocation status that cannot
+    // be checked locally is ignored by `certificate_trust_error_is_fatal`.
+    let flags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY;
+    let built = if engine_created {
+      CertGetCertificateChain(
+        Some(engine),
+        leaf,
+        None,
+        Some(additional),
+        &parameters,
+        flags,
+        None,
+        &mut chain,
+      )
+      .is_ok()
+    } else {
+      false
+    };
+
+    let trusted = built
+      && !chain.is_null()
+      && !certificate_trust_error_is_fatal((*chain).TrustStatus.dwErrorStatus)
+      && ssl_policy_accepts(chain, host);
+
+    if !chain.is_null() {
+      CertFreeCertificateChain(chain);
+    }
+    if engine_created && !engine.is_invalid() {
+      CertFreeCertificateChainEngine(Some(engine));
+    }
+    let _ = CertFreeCertificateContext(Some(leaf));
+    trusted
   }
-
-  let config = CERT_CHAIN_ENGINE_CONFIG {
-    cbSize: size_of::<CERT_CHAIN_ENGINE_CONFIG>() as u32,
-    hExclusiveRoot: roots,
-    ..CERT_CHAIN_ENGINE_CONFIG::default()
-  };
-  let mut engine = HCERTCHAINENGINE::default();
-  let engine_created = CertCreateCertificateChainEngine(&config, &mut engine).is_ok();
-
-  let parameters = CERT_CHAIN_PARA {
-    cbSize: size_of::<CERT_CHAIN_PARA>() as u32,
-    ..CERT_CHAIN_PARA::default()
-  };
-  let mut chain: *mut CERT_CHAIN_CONTEXT = std::ptr::null_mut();
-  // Cache-only flags keep this off the network. Revocation status that cannot
-  // be checked locally is ignored by `certificate_trust_error_is_fatal`.
-  let flags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY;
-  let built = if engine_created {
-    CertGetCertificateChain(
-      Some(engine),
-      leaf,
-      None,
-      Some(additional),
-      &parameters,
-      flags,
-      None,
-      &mut chain,
-    )
-    .is_ok()
-  } else {
-    false
-  };
-
-  let trusted = built
-    && !chain.is_null()
-    && !certificate_trust_error_is_fatal((*chain).TrustStatus.dwErrorStatus)
-    && ssl_policy_accepts(chain, host);
-
-  if !chain.is_null() {
-    CertFreeCertificateChain(chain);
-  }
-  if engine_created && !engine.is_invalid() {
-    CertFreeCertificateChainEngine(Some(engine));
-  }
-  let _ = CertFreeCertificateContext(Some(leaf));
-  trusted
 }
 
 /// Hostname check. Chain trust status has no name bit, so a public certificate
@@ -532,8 +534,11 @@ unsafe fn ssl_policy_accepts(chain: *const CERT_CHAIN_CONTEXT, host: &str) -> bo
     cbSize: size_of::<CERT_CHAIN_POLICY_STATUS>() as u32,
     ..CERT_CHAIN_POLICY_STATUS::default()
   };
-  CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &parameters, &mut status).as_bool()
-    && status.dwError == 0
+  let verified = unsafe {
+    CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &parameters, &mut status)
+      .as_bool()
+  };
+  verified && status.dwError == 0
 }
 
 struct KeyContainer {
@@ -669,32 +674,34 @@ unsafe fn delete_imported_certificate(
   der: &[u8],
   containers: &[KeyContainer],
 ) {
-  let search = CertCreateCertificateContext(encoding, der);
-  if search.is_null() {
-    return;
-  }
-  let mut previous: Option<*const CERT_CONTEXT> = None;
-  loop {
-    let found = CertFindCertificateInStore(
-      personal,
-      encoding,
-      0,
-      CERT_FIND_EXISTING,
-      Some(search.cast()),
-      previous,
-    );
-    if found.is_null() {
-      break;
+  unsafe {
+    let search = CertCreateCertificateContext(encoding, der);
+    if search.is_null() {
+      return;
     }
-    if certificate_uses_recorded_key(found, containers) {
-      // Frees `found`. The find call already freed `previous`.
-      let _ = CertDeleteCertificateFromStore(found);
-      previous = None;
-    } else {
-      previous = Some(found);
+    let mut previous: Option<*const CERT_CONTEXT> = None;
+    loop {
+      let found = CertFindCertificateInStore(
+        personal,
+        encoding,
+        0,
+        CERT_FIND_EXISTING,
+        Some(search.cast()),
+        previous,
+      );
+      if found.is_null() {
+        break;
+      }
+      if certificate_uses_recorded_key(found, containers) {
+        // Frees `found`. The find call already freed `previous`.
+        let _ = CertDeleteCertificateFromStore(found);
+        previous = None;
+      } else {
+        previous = Some(found);
+      }
     }
+    let _ = CertFreeCertificateContext(Some(search));
   }
-  let _ = CertFreeCertificateContext(Some(search));
 }
 
 unsafe fn certificate_uses_recorded_key(

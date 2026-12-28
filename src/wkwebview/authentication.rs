@@ -495,32 +495,36 @@ fn import_options(password: &NSString, keychain: *mut c_void) -> Option<CFRetain
 }
 
 unsafe fn identity_from_pkcs12_items(items: &CFArray) -> Option<*mut c_void> {
-  let count = CFArrayGetCount(items);
-  let mut index = 0;
-  while index < count {
-    let item = CFArrayGetValueAtIndex(items, index) as *const CFDictionary;
-    if !item.is_null() {
-      let identity = CFDictionaryGetValue(&*item, kSecImportItemIdentity as *const c_void);
-      if !identity.is_null() {
-        return Some(CFRetain(identity) as *mut c_void);
+  unsafe {
+    let count = CFArrayGetCount(items);
+    let mut index = 0;
+    while index < count {
+      let item = CFArrayGetValueAtIndex(items, index) as *const CFDictionary;
+      if !item.is_null() {
+        let identity = CFDictionaryGetValue(&*item, kSecImportItemIdentity as *const c_void);
+        if !identity.is_null() {
+          return Some(CFRetain(identity) as *mut c_void);
+        }
       }
+      index += 1;
     }
-    index += 1;
+    None
   }
-  None
 }
 
 unsafe fn first_of_type(items: &CFArray, type_id: usize) -> Option<*const c_void> {
-  let count = CFArrayGetCount(items);
-  let mut index = 0;
-  while index < count {
-    let item = CFArrayGetValueAtIndex(items, index);
-    if !item.is_null() && CFGetTypeID(item) == type_id {
-      return Some(item);
+  unsafe {
+    let count = CFArrayGetCount(items);
+    let mut index = 0;
+    while index < count {
+      let item = CFArrayGetValueAtIndex(items, index);
+      if !item.is_null() && CFGetTypeID(item) == type_id {
+        return Some(item);
+      }
+      index += 1;
     }
-    index += 1;
+    None
   }
-  None
 }
 
 struct NonNullArray(CFRetained<CFArray>);
@@ -539,14 +543,14 @@ impl std::ops::Deref for NonNullArray {
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
   fn CFRelease(cf: *const c_void);
   fn CFRetain(cf: *const c_void) -> *const c_void;
   fn CFGetTypeID(cf: *const c_void) -> usize;
 }
 
 #[link(name = "Security", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
   static kSecImportExportPassphrase: *const c_void;
   static kSecImportExportKeychain: *const c_void;
   static kSecImportItemIdentity: *const c_void;
